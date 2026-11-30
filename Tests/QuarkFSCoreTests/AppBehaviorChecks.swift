@@ -129,12 +129,23 @@ struct AppBehaviorChecks {
         setup.engine = EngineInspection(path: "fixture", isQuarkCapable: true, mountCommand: "nfsmount", version: nil, problem: nil)
         try require(setup.needsSetup, "an engine without cmount is not considered fully configured")
 
-        try checkMenuBarGlyph()
-
         let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
             .appendingPathComponent(".build/AppBehavior-\(UUID().uuidString)")
-        let paths = AppPaths(baseDirectory: root.appendingPathComponent("Support"))
+        defer { try? FileManager.default.removeItem(at: root) }
         let suite = "QuarkFS.Tests.\(UUID().uuidString)"
+        try await checkRecordedBridgeRecovery(root: root, suite: suite)
+        print("PASS: relaunch honors recorded and legacy cache profiles and preserves a live recorded bridge")
+        try await checkStoppedBridgeProfileChange(root: root, suite: suite)
+        print("PASS: switching a stopped balanced or performance bridge to zero-residual clears only the WebDAV cache")
+        try await checkRecordedCleanupFailure(root: root, suite: suite)
+        print("PASS: a recorded WebDAV cache cleanup failure leaves quit available and is retried across relaunch")
+        try checkMenuBarGlyph()
+        if CommandLine.arguments.dropFirst().elementsEqual(["--socket-free"]) {
+            print("PASS: socket-free application behavior checks")
+            return
+        }
+
+        let paths = AppPaths(baseDirectory: root.appendingPathComponent("Support"))
         let defaults = UserDefaults(suiteName: suite)!
         let credentials = TestCredentials()
         let stubUpdates = StubUpdateTransport(tag: "v1.1.3")
@@ -149,10 +160,8 @@ struct AppBehaviorChecks {
         model.settings.mountPath = root.appendingPathComponent("Mount").path
         model.settings.infusePort = try freePort()
         model.settings.openFinderAfterMount = false
-        defer {
-            defaults.removePersistentDomain(forName: suite)
-            try? FileManager.default.removeItem(at: root)
-        }
+        model.settings.autoCleanup = false
+        defer { defaults.removePersistentDomain(forName: suite) }
 
         do {
             try paths.prepare()
@@ -206,6 +215,9 @@ struct AppBehaviorChecks {
                         "engine requests download links as the Quark PC client, not as the web page")
             try require(configLines.count == 4, "runtime config contains only the remote type, cookie and user agent")
             try require(model.preflight.hasCompletedCheck, "the first live preflight resolves setup visibility")
+            let webDAVSample = paths.infuseCacheDirectory.appendingPathComponent("sample")
+            let cacheData = Data("cache".utf8)
+            try cacheData.write(to: webDAVSample)
             let oldPort = model.settings.infusePort
             let newPort = try freePort()
             await model.applyInfusePort(String(newPort))
@@ -213,6 +225,7 @@ struct AppBehaviorChecks {
             try require(await connection(port: newPort, authorization: bridgeAuthorization) == .ready, "new port accepts WebDAV")
             try require(await connection(port: oldPort, authorization: bridgeAuthorization) != .ready, "old port is closed")
             try require(credentials.loadCount == 1, "restart reuses the credential")
+            try require(!FileManager.default.fileExists(atPath: webDAVSample.path), "restart removes the previous zero-residual bridge's cache")
 
             let conflict = AppModel(credentialStore: TestCredentials(), defaults: UserDefaults(suiteName: suite + ".conflict")!,
                                     paths: AppPaths(baseDirectory: root.appendingPathComponent("ConflictSupport")),
@@ -242,10 +255,15 @@ struct AppBehaviorChecks {
                 let reported = !failing.infuseBridgeRunning && !failing.infuseBridgeActive
                     && failing.infuseBridgeDetail.contains("检查") && !failing.infuseBridgeDetail.contains("已就绪")
                 let listenerClosed = WebDAVHealth.isPortAvailable(failing.settings.infusePort)
+                let startCount = try? String(contentsOf: failingPaths.supportDirectory.appendingPathComponent("webdav-start-count"), encoding: .utf8)
+                let stopState = try? String(contentsOf: failingPaths.supportDirectory.appendingPathComponent("webdav-stop-observation"), encoding: .utf8)
+                let cacheEmpty = try directoryIsEmpty(failingPaths.infuseCacheDirectory)
                 _ = await failing.shutdownNow()
                 UserDefaults.standard.removePersistentDomain(forName: failingSuite)
-                try require(reported && listenerClosed,
+                try require(reported && listenerClosed && startCount == "1",
                             "a bridge whose directory check fails (\(mode)) is stopped and reported, never shown as ready")
+                try require(stopState == "cache-present" && cacheEmpty,
+                            "a bridge whose directory check fails (\(mode)) leaves its zero-residual cache empty after stopping")
             }
 
             // Another local service already listens on the requested port.
@@ -270,18 +288,38 @@ struct AppBehaviorChecks {
                         "a port change whose restart fails is rolled back to the working port")
             try require(model.logs.contains { $0.contains("已恢复端口 \(newPort)") }, "the rollback is explained")
 
+            let mountSample = paths.mountCacheDirectory.appendingPathComponent("keep-me")
+            try cacheData.write(to: mountSample)
+            let nestedCache = paths.infuseCacheDirectory.appendingPathComponent("nested")
+            try FileManager.default.createDirectory(at: nestedCache, withIntermediateDirectories: false)
+            try FileManager.default.createSymbolicLink(at: nestedCache.appendingPathComponent("outside"),
+                                                       withDestinationURL: paths.mountCacheDirectory)
+            let stopObservation = paths.supportDirectory.appendingPathComponent("webdav-stop-observation")
+            try FileManager.default.removeItem(at: stopObservation)
+            let unexpectedExitCount = model.logs.filter { $0.contains("连接已停止（代码") }.count
             await model.disconnectInfuseBridge()
             try require(!model.infuseBridgeActive && !model.infuseBridgeRunning, "stop updates state")
-            try require(!model.logs.contains { $0.contains("连接已停止（代码") },
-                        "deliberate stops and restarts are not reported as an unexpected bridge exit")
+            try require(try directoryIsEmpty(paths.infuseCacheDirectory), "stop empties the zero-residual bridge cache with auto-cleanup disabled")
+            try require((try? Data(contentsOf: mountSample)) == cacheData, "stop leaves the target of a nested WebDAV cache symlink intact")
+            try require((try? String(contentsOf: stopObservation, encoding: .utf8)) == "cache-present",
+                        "the zero-residual bridge stops before its cache is deleted")
+            try require(model.logs.filter { $0.contains("连接已停止（代码") }.count == unexpectedExitCount,
+                        "the deliberate stop is not reported as an unexpected bridge exit")
             try require(await connection(port: newPort, authorization: bridgeAuthorization) != .ready, "stop closes the listener")
             await model.bootstrap()
             try require(!model.infuseBridgeActive, "reopening the window does not undo an explicit stop")
             await model.restartInfuseBridge()
             try require(model.infuseBridgeRunning, "stopped bridge can restart")
-            if let pid = model.infuseBridgeProcessIdentifier { kill(pid, SIGKILL) }
-            try require(await waitUntil { !model.infuseBridgeRunning && model.logs.contains { $0.contains("连接已停止（代码") } },
-                        "an unexpected bridge exit is still reported")
+            let fixtureCacheFile = paths.infuseCacheDirectory.appendingPathComponent("fixture-open-file")
+            try require(FileManager.default.fileExists(atPath: fixtureCacheFile.path), "the running bridge has written to the WebDAV cache")
+            guard let pid = model.infuseBridgeProcessIdentifier else {
+                throw NSError(domain: "QuarkFS.BehaviorTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "the running bridge needs a process identifier"])
+            }
+            try require(kill(pid, SIGKILL) == 0, "the test kills the running bridge")
+            try require(await waitUntil {
+                !model.infuseBridgeActive && model.logs.filter { $0.contains("连接已停止（代码") }.count > unexpectedExitCount
+            }, "an unexpected bridge exit is reported")
+            try require(try directoryIsEmpty(paths.infuseCacheDirectory), "an unexpected bridge exit empties its zero-residual cache")
             await model.restartInfuseBridge()
             try require(model.infuseBridgeRunning, "the bridge restarts after an unexpected exit")
 
@@ -337,9 +375,8 @@ struct AppBehaviorChecks {
             try require(model.settings.mountPath == originalMount, "application data cannot become the mount directory")
             await model.applyInfusePort("70000")
             try require(model.settings.infusePort == newPort, "invalid port is rejected")
-            try Data("cache".utf8).write(to: paths.infuseCacheDirectory.appendingPathComponent("sample"))
-            let stopObservation = paths.supportDirectory.appendingPathComponent("webdav-stop-observation")
-            try? FileManager.default.removeItem(at: stopObservation)
+            try cacheData.write(to: webDAVSample)
+            try FileManager.default.removeItem(at: stopObservation)
             let bridgeBeforeCleanup = model.infuseBridgeProcessIdentifier
             await model.clearCache()
             try require(model.infuseBridgeRunning, "cache cleanup restarts the bridge")
@@ -350,17 +387,43 @@ struct AppBehaviorChecks {
                         && model.infuseBridgeProcessIdentifier != bridgeBeforeCleanup,
                         "cache cleanup replaces the bridge process instead of keeping the old one")
 
+            try cacheData.write(to: webDAVSample)
+            model.settings.profile = .balanced
+            await model.persistSettings()
+            try require(model.infuseBridgeRunning && !FileManager.default.fileExists(atPath: webDAVSample.path),
+                        "switching profiles cleans the cache of the outgoing zero-residual bridge")
+            for profile in [CacheProfile.balanced, .performance] {
+                model.settings.profile = profile
+                if !model.infuseBridgeRunning { await model.restartInfuseBridge() }
+                try require(model.infuseBridgeRunning && EngineProcessRecord.load(from: paths.webDAVEngineRecord)?.cacheProfile == profile,
+                            "the \(profile.rawValue) bridge is serving")
+                try cacheData.write(to: webDAVSample)
+                await model.disconnectInfuseBridge()
+                try require(!model.infuseBridgeActive && (try? Data(contentsOf: webDAVSample)) == cacheData,
+                            "stop preserves the \(profile.rawValue) bridge cache")
+            }
+            model.settings.profile = .zeroResidual
+            await model.persistSettings()
+            try require(!model.infuseBridgeActive && (try directoryIsEmpty(paths.infuseCacheDirectory)),
+                        "the zero-residual profile clears the manually stopped bridge's cache before it is restarted")
+            await model.restartInfuseBridge()
+            try require(model.infuseBridgeRunning && EngineProcessRecord.load(from: paths.webDAVEngineRecord)?.cacheProfile == .zeroResidual,
+                        "the zero-residual bridge is serving again")
+
             try await checkCancelledQuit(root: root, suite: suite)
             try await checkLoginDuringOtherWork(root: root, suite: suite)
             try await checkUnmountOutcomes(root: root, suite: suite)
             try await checkRelaunchAfterCrash(root: root, suite: suite)
             try await checkRelaunchAfterCrash(root: root, suite: suite, loggedOut: true)
+            try await checkRunningBridgeCleanupFailure(root: root, suite: suite)
             try await checkUpdateLifecycle(root: root, suite: suite)
 
             let forgetLeftover = paths.runtimeDirectory.appendingPathComponent(".rclone-forget-leftover.tmp")
             try Data("leftover-secret".utf8).write(to: forgetLeftover)
+            try cacheData.write(to: webDAVSample)
             await model.forgetCredential()
             try require(!model.infuseBridgeActive && !model.preflight.hasCredential, "logout stops the bridge")
+            try require(try directoryIsEmpty(paths.infuseCacheDirectory), "logout empties the zero-residual bridge cache")
             try require(model.preflight.needsSetup, "logout refreshes the visible setup requirement")
             try require(!FileManager.default.fileExists(atPath: paths.runtimeConfig.path), "logout removes runtime credentials")
             try require(!FileManager.default.fileExists(atPath: forgetLeftover.path),
@@ -378,14 +441,24 @@ struct AppBehaviorChecks {
                         "a login while still logged in writes the new cookie to the runtime config")
             let quitLeftover = paths.runtimeDirectory.appendingPathComponent(".rclone-quit-leftover.tmp")
             try Data("leftover-secret".utf8).write(to: quitLeftover)
+            try cacheData.write(to: webDAVSample)
+            try cacheData.write(to: mountSample)
+            try FileManager.default.removeItem(at: stopObservation)
+            // Keep the zero-residual process running under settings that skip whole-cache cleanup on quit.
+            model.settings.profile = .balanced
             try require(await model.shutdownNow(), "application can shut down cleanly")
             try require(await connection(port: newPort, authorization: bridgeAuthorization) != .ready, "quit leaves no listener")
+            try require((try? String(contentsOf: stopObservation, encoding: .utf8)) == "cache-present",
+                        "quit stops the running bridge while its cache is still present")
+            try require((try? Data(contentsOf: mountSample)) == cacheData,
+                        "quit leaves the mount cache intact with the whole-cache policy disabled")
+            try require(try directoryIsEmpty(paths.infuseCacheDirectory), "stopping the zero-residual bridge on quit empties its cache")
             try require(!FileManager.default.fileExists(atPath: paths.runtimeConfig.path), "quit removes runtime credentials")
             try require(!FileManager.default.fileExists(atPath: quitLeftover.path),
                         "quit removes leftover .rclone-*.tmp files alongside rclone.conf")
             try require(UpdateChecker.liveTransportConstructionCount == 0 && UpdateChecker.liveTransportCallCount == 0,
                         "no live update transport may be constructed or called during application behavior checks")
-            print("PASS: application startup, readiness, WebDAV authentication, runtime config, read-error reporting, port change and rollback, stop/restart, crash recovery, window reopening, cache cleanup, cancelled quit, login during other work, unmount outcomes, update checks, logout/login and shutdown")
+            print("PASS: application startup, readiness, WebDAV authentication, runtime config, read-error reporting, port change and rollback, stop/restart, crash recovery, window reopening, profile-specific cache cleanup and symlink containment, cancelled quit, login during other work, unmount outcomes, update checks, logout/login and shutdown")
         } catch {
             _ = await model.shutdownNow()
             throw error
@@ -542,16 +615,233 @@ struct AppBehaviorChecks {
         }
     }
 
+    /// Use a child process to model exited and still-owned records without listeners.
+    @MainActor static func checkRecordedBridgeRecovery(root: URL, suite: String) async throws {
+        let cases: [(name: String, recorded: CacheProfile?, current: CacheProfile, running: Bool, clears: Bool)] = [
+            ("recorded-zero", .zeroResidual, .balanced, false, true),
+            ("legacy-zero", nil, .zeroResidual, false, true),
+            ("legacy-balanced", nil, .balanced, false, false),
+            ("recorded-balanced", .balanced, .zeroResidual, false, false),
+            ("recorded-performance", .performance, .zeroResidual, false, false),
+            ("still-running", .zeroResidual, .zeroResidual, true, false)
+        ]
+        for scenario in cases {
+            let paths = AppPaths(baseDirectory: root.appendingPathComponent("RecordedBridge-\(scenario.name)"))
+            try paths.prepare()
+            let sample = paths.infuseCacheDirectory.appendingPathComponent("leftover")
+            let sampleData = Data("recorded cache".utf8)
+            try sampleData.write(to: sample)
+
+            let engine = Process()
+            engine.executableURL = URL(fileURLWithPath: "/bin/sleep")
+            engine.arguments = ["30"]
+            try engine.run()
+            defer {
+                if engine.isRunning { engine.terminate() }
+                engine.waitUntilExit()
+            }
+            guard let record = EngineProcessRecord(runningProcess: engine.processIdentifier, cacheProfile: scenario.recorded) else {
+                throw NSError(domain: "QuarkFS.BehaviorTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "the fixture needs a process record"])
+            }
+            try record.save(to: paths.webDAVEngineRecord)
+            if scenario.recorded == nil {
+                let json = try JSONSerialization.jsonObject(with: Data(contentsOf: paths.webDAVEngineRecord)) as? [String: Any]
+                try require(json != nil && json?["cacheProfile"] == nil, "the legacy process record omits cacheProfile")
+            }
+            if !scenario.running {
+                engine.terminate()
+                engine.waitUntilExit()
+            }
+
+            let credentials = TestCredentials()
+            if !scenario.running { try credentials.delete() }
+            let defaultsSuite = suite + "." + scenario.name
+            let defaults = UserDefaults(suiteName: defaultsSuite)!
+            defer { defaults.removePersistentDomain(forName: defaultsSuite) }
+            let model = cacheCheckModel(root: root, paths: paths, defaults: defaults, credentials: credentials,
+                                        profile: scenario.current)
+            await model.bootstrap()
+            try require(!model.infuseBridgeActive && model.infuseBridgeProcessIdentifier == nil,
+                        "recovery of \(scenario.name) does not start a new bridge")
+            if scenario.clears {
+                try require(try directoryIsEmpty(paths.infuseCacheDirectory), "recovery of \(scenario.name) clears the recorded cache")
+            } else {
+                try require((try? Data(contentsOf: sample)) == sampleData, "recovery of \(scenario.name) keeps the recorded cache")
+            }
+            if scenario.running {
+                try require(model.preflight.hasCredential && model.preflight.engine.isQuarkCapable,
+                            "the still-running case could otherwise start the bridge")
+                let startCount = paths.supportDirectory.appendingPathComponent("webdav-start-count")
+                try require(engine.isRunning && EngineProcessRecord.load(from: paths.webDAVEngineRecord) == record
+                            && !FileManager.default.fileExists(atPath: startCount.path)
+                            && model.infuseBridgeDetail.contains("尚未停止"),
+                            "recovery preserves the live recorded engine and reports why a replacement did not start")
+            } else {
+                try require(!FileManager.default.fileExists(atPath: paths.webDAVEngineRecord.path),
+                            "recovery removes the exited process record for \(scenario.name)")
+            }
+        }
+    }
+
+    @MainActor static func checkStoppedBridgeProfileChange(root: URL, suite: String) async throws {
+        for profile in [CacheProfile.balanced, .performance] {
+            let paths = AppPaths(baseDirectory: root.appendingPathComponent("StoppedBridge-\(profile.rawValue)"))
+            let defaultsSuite = suite + ".stopped-" + profile.rawValue
+            let defaults = UserDefaults(suiteName: defaultsSuite)!
+            defer { defaults.removePersistentDomain(forName: defaultsSuite) }
+            let credentials = TestCredentials()
+            try credentials.delete()
+            let model = cacheCheckModel(root: root, paths: paths, defaults: defaults, credentials: credentials, profile: profile)
+            await model.bootstrap()
+            await model.persistSettings()
+            let cacheData = Data("retained cache".utf8)
+            let mountSample = paths.mountCacheDirectory.appendingPathComponent("sample")
+            try cacheData.write(to: mountSample)
+            try cacheData.write(to: paths.infuseCacheDirectory.appendingPathComponent("sample"))
+            try require(!model.infuseBridgeActive, "the \(profile.rawValue) bridge is stopped before changing profile")
+            model.settings.profile = .zeroResidual
+            await model.persistSettings()
+            try require(!model.infuseBridgeActive && (try directoryIsEmpty(paths.infuseCacheDirectory)),
+                        "switching the stopped \(profile.rawValue) bridge to zero-residual empties its cache without starting it")
+            try require((try? Data(contentsOf: mountSample)) == cacheData, "the profile change leaves mount cache intact")
+        }
+    }
+
+    @MainActor private static func cacheCheckModel(root: URL, paths: AppPaths, defaults: UserDefaults,
+                                                   credentials: TestCredentials, profile: CacheProfile = .zeroResidual,
+                                                   port: Int = 49152) -> AppModel {
+        let model = AppModel(credentialStore: credentials, defaults: defaults, paths: paths,
+                             runningVersion: "1.1.3", openURL: { _ in },
+                             updateTransport: StubUpdateTransport().makeTransport())
+        model.settings.mountPath = root.appendingPathComponent("BridgeCacheCheckMount").path
+        model.settings.infusePort = port
+        model.settings.profile = profile
+        model.settings.autoCleanup = false
+        model.settings.automaticUpdateCheck = false
+        return model
+    }
+
+    @MainActor static func checkRecordedCleanupFailure(root: URL, suite: String) async throws {
+        let paths = AppPaths(baseDirectory: root.appendingPathComponent("RecordedCleanupFailure"))
+        try paths.prepare()
+        let lockedCache = paths.infuseCacheDirectory.appendingPathComponent("locked")
+        try FileManager.default.createDirectory(at: lockedCache, withIntermediateDirectories: false)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: lockedCache.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: lockedCache.path) }
+
+        let engine = Process()
+        engine.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        engine.arguments = ["30"]
+        try engine.run()
+        defer {
+            if engine.isRunning { engine.terminate() }
+            engine.waitUntilExit()
+        }
+        guard let record = EngineProcessRecord(runningProcess: engine.processIdentifier, cacheProfile: .zeroResidual) else {
+            throw NSError(domain: "QuarkFS.BehaviorTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "the cleanup failure fixture needs a process record"])
+        }
+        try record.save(to: paths.webDAVEngineRecord)
+        engine.terminate()
+        engine.waitUntilExit()
+
+        let credentials = TestCredentials()
+        try credentials.delete()
+        let defaultsSuite = suite + ".recorded-cleanup-failure"
+        defer { UserDefaults.standard.removePersistentDomain(forName: defaultsSuite) }
+        let failureMessage = "无法清理本机连接缓存"
+        let first = cacheCheckModel(root: root, paths: paths, defaults: UserDefaults(suiteName: defaultsSuite)!,
+                                    credentials: credentials, profile: .balanced)
+        await first.bootstrap()
+        try require(first.bridgeCacheCleanupIssue != nil && first.logs.filter { $0.contains(failureMessage) }.count == 1,
+                    "a recorded cache cleanup failure is visible and logged once")
+        try require(await first.shutdownNow(), "quit proceeds with a pending WebDAV cache cleanup")
+
+        let second = cacheCheckModel(root: root, paths: paths, defaults: UserDefaults(suiteName: defaultsSuite)!,
+                                     credentials: credentials, profile: .balanced)
+        await second.bootstrap()
+        try require(second.bridgeCacheCleanupIssue != nil && second.logs.filter { $0.contains(failureMessage) }.count == 1,
+                    "relaunch retries the pending cache cleanup once and shows its failure")
+        try require(FileManager.default.fileExists(atPath: lockedCache.path), "failed cleanup leaves the inaccessible cache in place")
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: lockedCache.path)
+        await second.restartInfuseBridge()
+        try require(!second.infuseBridgeActive && second.bridgeCacheCleanupIssue == nil,
+                    "successful retry clears the warning while the logged-out bridge stays stopped")
+        try require(try directoryIsEmpty(paths.infuseCacheDirectory), "successful retry removes the remaining cache")
+    }
+
+    @MainActor static func checkRunningBridgeCleanupFailure(root: URL, suite: String) async throws {
+        let paths = AppPaths(baseDirectory: root.appendingPathComponent("RunningCleanupFailure"))
+        let defaultsSuite = suite + ".running-cleanup-failure"
+        defer { UserDefaults.standard.removePersistentDomain(forName: defaultsSuite) }
+        let port = try freePort()
+        let credentials = TestCredentials()
+        let first = cacheCheckModel(root: root, paths: paths, defaults: UserDefaults(suiteName: defaultsSuite)!,
+                                    credentials: credentials, port: port)
+        let lockedCache = paths.infuseCacheDirectory.appendingPathComponent("locked")
+        let failureMessage = "无法清理本机连接缓存"
+        do {
+            await first.bootstrap()
+            try require(first.infuseBridgeRunning, "the bridge serves before testing a cleanup failure on quit")
+            try FileManager.default.createDirectory(at: lockedCache, withIntermediateDirectories: false)
+            try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: lockedCache.path)
+            // Leave the original zero-residual engine running and suppress whole-cache cleanup.
+            first.settings.profile = .balanced
+            try require(await first.shutdownNow(), "quit still succeeds if stopping the active bridge cannot empty its cache")
+            try require(!first.infuseBridgeActive && WebDAVHealth.isPortAvailable(port), "quit closes the active bridge's listener")
+            try require(first.bridgeCacheCleanupIssue != nil && first.logs.filter { $0.contains(failureMessage) }.count == 1,
+                        "quit exposes the deletion failure once")
+            try require(!first.logs.contains { $0.contains("连接已停止（代码") },
+                        "quit after failed cleanup does not report a deliberate stop as an unexpected exit")
+        } catch {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: lockedCache.path)
+            _ = await first.shutdownNow()
+            throw error
+        }
+
+        let second = cacheCheckModel(root: root, paths: paths, defaults: UserDefaults(suiteName: defaultsSuite)!,
+                                     credentials: credentials, port: port)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: lockedCache.path) }
+        do {
+            await second.bootstrap()
+            try require(second.bridgeCacheCleanupIssue != nil && second.logs.filter { $0.contains(failureMessage) }.count == 1,
+                        "the next launch retries the failed cleanup once and keeps its warning visible")
+            try require(second.logs.filter { $0.contains("本机连接缓存重试清理失败，已启动连接") && $0.contains("60 秒") }.count == 1,
+                        "the log records the fallback to the engine's 60-second maximum idle time")
+            let authorization = try second.webDAVCredentials().authorization
+            let health = await connection(port: port, authorization: authorization)
+            try require(second.infuseBridgeRunning && health == .ready,
+                        "the bridge serves authenticated requests after a failed cleanup retry")
+            try require(FileManager.default.fileExists(atPath: lockedCache.path), "the inaccessible cache is still present")
+
+            await second.forgetCredential()
+            try require(credentials.current == nil && !second.preflight.hasCredential && !second.infuseBridgeActive,
+                        "sign-out stops the bridge and deletes the credential despite failed cleanup")
+            try require(WebDAVHealth.isPortAvailable(port) && !FileManager.default.fileExists(atPath: paths.runtimeConfig.path),
+                        "sign-out closes the listener and removes runtime credentials after failed cleanup")
+            try require(second.bridgeCacheCleanupIssue != nil && second.logs.filter { $0.contains(failureMessage) }.count == 2,
+                        "sign-out exposes its own cleanup failure once")
+            try require(!second.logs.contains { $0.contains("连接已停止（代码") },
+                        "sign-out after failed cleanup does not report a deliberate stop as an unexpected exit")
+        } catch {
+            _ = await second.shutdownNow()
+            throw error
+        }
+        print("PASS: quit and sign-out proceed after WebDAV cleanup fails, and the next start retries once and serves despite another failure")
+    }
+
     /// Runs in a child process: start the bridge, then die like a crash or a
     /// force quit, leaving the WebDAV engine running without its app.
     @MainActor static func crashAfterBootstrap(support: URL, port: Int, suite: String) async throws {
+        try require((1024...65535).contains(port) && port != 8686, "the crash helper must use a fixture port")
+        let paths = AppPaths(baseDirectory: support)
         let model = AppModel(credentialStore: TestCredentials(), defaults: UserDefaults(suiteName: suite)!,
-                             paths: AppPaths(baseDirectory: support), runningVersion: "1.1.3", openURL: { _ in },
+                             paths: paths, runningVersion: "1.1.3", openURL: { _ in },
                              updateTransport: StubUpdateTransport().makeTransport())
         model.settings.mountPath = support.deletingLastPathComponent().appendingPathComponent("CrashMount").path
         model.settings.infusePort = port
         await model.bootstrap()
         guard model.infuseBridgeRunning, let pid = model.infuseBridgeProcessIdentifier else { exit(3) }
+        try Data("leftover cache".utf8).write(to: paths.infuseCacheDirectory.appendingPathComponent("crash-cache-sample"))
         try Data(String(pid).utf8).write(to: support.appendingPathComponent("crash-helper-engine"))
         kill(getpid(), SIGKILL)
     }
@@ -578,28 +868,38 @@ struct AppBehaviorChecks {
 
         let relaunchCredentials = TestCredentials()
         if loggedOut { try relaunchCredentials.delete() }
+        let paths = AppPaths(baseDirectory: support)
+        let cacheSample = paths.infuseCacheDirectory.appendingPathComponent("crash-cache-sample")
+        try require(FileManager.default.fileExists(atPath: cacheSample.path), "the fixture left cache data behind when it crashed")
         let model = AppModel(credentialStore: relaunchCredentials, defaults: UserDefaults(suiteName: defaultsSuite)!,
-                             paths: AppPaths(baseDirectory: support), runningVersion: "1.1.3", openURL: { _ in },
+                             paths: paths, runningVersion: "1.1.3", openURL: { _ in },
                              updateTransport: StubUpdateTransport().makeTransport())
         model.settings.mountPath = root.appendingPathComponent("CrashMount").path
         model.settings.infusePort = port
+        model.settings.autoCleanup = false
+        if loggedOut { model.settings.profile = .balanced }
         await model.bootstrap()
         if loggedOut {
             // The leftover engine still holds the old cookie in memory; a
             // relaunch without a login must stop it, not leave it serving.
             let stopped = await waitUntil { kill(leftover, 0) != 0 }
-            let notStarted = !model.infuseBridgeRunning
+            let startCount = try? String(contentsOf: support.appendingPathComponent("webdav-start-count"), encoding: .utf8)
+            let notStarted = !model.infuseBridgeActive && startCount == "1"
+            let cacheEmpty = try directoryIsEmpty(paths.infuseCacheDirectory)
             _ = await model.shutdownNow()
             try require(stopped, "a relaunch while logged out still stops the leftover engine of the crashed app")
             try require(notStarted, "a relaunch while logged out does not start a new bridge")
+            try require(cacheEmpty, "a relaunch while logged out cleans the crashed bridge's zero-residual cache under a different current profile")
             return
         }
         let recovered = model.infuseBridgeRunning && model.infuseBridgeProcessIdentifier != leftover
             && model.logs.contains { $0.contains("遗留") }
         let leftoverStopped = await waitUntil { kill(leftover, 0) != 0 }
+        let cacheAtReplacementStart = try? String(contentsOf: support.appendingPathComponent("webdav-crash-cache-at-start"), encoding: .utf8)
         _ = await model.shutdownNow()
         try require(recovered, "a relaunch after a crash recovers the port held by the app's own leftover engine")
         try require(leftoverStopped, "the leftover engine is stopped, not left serving beside the new one")
+        try require(cacheAtReplacementStart == "cache-missing", "a relaunch after a crash cleans the previous zero-residual bridge's cache before the replacement starts")
     }
 
     /// Menu-bar glyph mapping covers every MountStatus case plus read issues,
@@ -1076,6 +1376,14 @@ struct AppBehaviorChecks {
         (try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? NSNumber)?.intValue ?? -1
     }
 
+    static func directoryIsEmpty(_ directory: URL) throws -> Bool {
+        do {
+            return try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty
+        } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
+            return true
+        }
+    }
+
     static func get(port: Int, path: String, authorization: String) async -> Int? {
         var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)\(path)")!, timeoutInterval: 2)
         request.setValue(authorization, forHTTPHeaderField: "Authorization")
@@ -1108,12 +1416,18 @@ struct AppBehaviorChecks {
         let bound = withUnsafePointer(to: &addr) { p in
             p.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
         }
-        guard bound == 0, listen(fd, 4) == 0 else { close(fd); throw POSIXError(.EADDRINUSE) }
+        guard bound == 0, listen(fd, 4) == 0 else {
+            let error = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            close(fd)
+            throw error
+        }
         var length = socklen_t(MemoryLayout<sockaddr_in>.size)
         _ = withUnsafeMutablePointer(to: &addr) { p in
             p.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &length) }
         }
-        return (fd, Int(UInt16(bigEndian: addr.sin_port)))
+        let port = Int(UInt16(bigEndian: addr.sin_port))
+        guard (1024...65535).contains(port), port != 8686 else { close(fd); throw POSIXError(.EADDRINUSE) }
+        return (fd, port)
     }
 
     static func freePort() throws -> Int {
@@ -1127,11 +1441,13 @@ struct AppBehaviorChecks {
         let result = withUnsafePointer(to: &addr) { p in
             p.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
         }
-        guard result == 0 else { throw POSIXError(.EADDRINUSE) }
+        guard result == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         var length = socklen_t(MemoryLayout<sockaddr_in>.size)
         _ = withUnsafeMutablePointer(to: &addr) { p in
             p.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &length) }
         }
-        return Int(UInt16(bigEndian: addr.sin_port))
+        let port = Int(UInt16(bigEndian: addr.sin_port))
+        guard (1024...65535).contains(port), port != 8686 else { throw POSIXError(.EADDRINUSE) }
+        return port
     }
 }

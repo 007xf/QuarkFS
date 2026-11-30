@@ -29,8 +29,7 @@ check(zeroPlan.arguments.contains("--read-only"), "挂载必须只读")
 check(zeroPlan.arguments.contains(paths.mountCacheDirectory.path), "磁盘挂载必须使用独立缓存目录")
 
 let zeroInfusePlan = InfusePlanBuilder.make(settings: zeroSettings, paths: paths)
-check(zeroInfusePlan.contains("off"), "Infuse 零残留模式必须关闭磁盘视频缓存")
-check(!zeroInfusePlan.contains("--vfs-cache-max-size"), "Infuse 零残留模式不应配置磁盘缓存上限")
+check(zeroInfusePlan.contains("--read-only"), "WebDAV 必须只读")
 check(zeroInfusePlan.contains(paths.infuseCacheDirectory.path), "Infuse 必须使用独立缓存目录")
 
 let balancedSettings = AppSettings(
@@ -56,17 +55,26 @@ func value(after flag: String, in arguments: [String]) -> String? {
     return arguments[index + 1]
 }
 
+func checkOptions(_ options: [(String, String?)], in arguments: [String], label: String) {
+    for (flag, expected) in options {
+        let count = arguments.filter { $0 == flag || $0.hasPrefix("\(flag)=") }.count
+        check(count == (expected == nil ? 0 : 1) && value(after: flag, in: arguments) == expected,
+              "\(label) \(flag) 应为 \(expected ?? "未设置")")
+    }
+}
+
 func enginePlans(_ settings: AppSettings) -> [(name: String, arguments: [String])] {
     [("磁盘挂载", MountPlanBuilder.make(settings: settings, paths: paths).arguments),
      ("Infuse", InfusePlanBuilder.make(settings: settings, paths: paths))]
 }
 
-// Every profile and cleanup choice must reach both engines as exact options:
-// a missing size limit or a wrong buffer silently changes disk and memory use.
-let expectedProfiles: [(profile: CacheProfile, mode: String, buffer: String, limit: String?)] = [
-    (.zeroResidual, "off", "256M", nil),
-    (.balanced, "full", "512M", "5G"),
-    (.performance, "full", "1G", "20G")
+// Exact values and one occurrence per flag prevent a second argument from
+// overriding the intended size, mode or age.
+let expectedProfiles: [(profile: CacheProfile, mountMode: String, mountBuffer: String,
+                        mountReadAhead: String?, mountLimit: String?, webDAVLimit: String)] = [
+    (.zeroResidual, "off", "256M", nil, nil, "2G"),
+    (.balanced, "full", "16M", "256M", "5G", "5G"),
+    (.performance, "full", "16M", "512M", "20G", "20G")
 ]
 check(expectedProfiles.map(\.profile) == CacheProfile.allCases, "每个缓存策略都必须有参数检查")
 for expected in expectedProfiles {
@@ -77,18 +85,31 @@ for expected in expectedProfiles {
             autoCleanup: autoCleanup,
             cleanupDelaySeconds: 90
         )
-        for plan in enginePlans(settings) {
-            let label = "\(plan.name) \(expected.profile.title) 自动清理=\(autoCleanup)"
-            let arguments = plan.arguments
-            check(value(after: "--vfs-cache-mode", in: arguments) == expected.mode, "\(label) 缓存模式应为 \(expected.mode)")
-            check(value(after: "--buffer-size", in: arguments) == expected.buffer, "\(label) 内存预读应为 \(expected.buffer)")
-            check(value(after: "--vfs-cache-max-size", in: arguments) == expected.limit, "\(label) 磁盘缓存上限不正确")
-            check(value(after: "--vfs-cache-poll-interval", in: arguments) == expected.limit.map { _ in "15s" },
-                  "\(label) 缓存清理检查间隔不正确")
-            let expectedAge = expected.limit.map { _ in autoCleanup ? "90s" : "24h" }
-            check(value(after: "--vfs-cache-max-age", in: arguments) == expectedAge, "\(label) 缓存保留时间不正确")
-            check(arguments.filter { $0 == "--vfs-cache-max-size" }.count <= 1, "\(label) 不能重复传入缓存上限")
-        }
+        let label = "\(expected.profile.title) 自动清理=\(autoCleanup)"
+        let configuredAge = autoCleanup ? "90s" : "24h"
+        checkOptions([
+            ("--vfs-cache-mode", expected.mountMode),
+            ("--buffer-size", expected.mountBuffer),
+            ("--vfs-read-ahead", expected.mountReadAhead),
+            ("--vfs-read-chunk-size", "64M"),
+            ("--vfs-read-chunk-size-limit", "512M"),
+            ("--vfs-cache-max-size", expected.mountLimit),
+            ("--vfs-cache-poll-interval", expected.mountLimit.map { _ in "15s" }),
+            ("--vfs-cache-max-age", expected.mountLimit.map { _ in configuredAge })
+        ], in: MountPlanBuilder.make(settings: settings, paths: paths).arguments, label: "磁盘挂载 \(label)")
+
+        checkOptions([
+            ("--vfs-cache-mode", "full"),
+            ("--buffer-size", "16M"),
+            ("--vfs-read-ahead", "0"),
+            ("--vfs-read-chunk-size", "16M"),
+            ("--vfs-read-chunk-size-limit", "256M"),
+            ("--vfs-read-chunk-streams", nil),
+            ("--dir-cache-time", "10m"),
+            ("--vfs-cache-max-size", expected.webDAVLimit),
+            ("--vfs-cache-poll-interval", "15s"),
+            ("--vfs-cache-max-age", expected.profile == .zeroResidual ? "60s" : configuredAge)
+        ], in: InfusePlanBuilder.make(settings: settings, paths: paths), label: "WebDAV \(label)")
     }
 }
 
@@ -107,6 +128,12 @@ check(cacheManager.allocatedBytes() > 0, "缓存占用应可统计")
 try cacheManager.clear()
 let remainingCacheItems = try FileManager.default.contentsOfDirectory(atPath: paths.cacheDirectory.path)
 check(remainingCacheItems.isEmpty, "缓存目录应被清空")
+let missingCacheSupport = temporaryRoot.appendingPathComponent("Missing Support", isDirectory: true)
+let missingCacheRoot = missingCacheSupport.appendingPathComponent("Cache", isDirectory: true)
+    .appendingPathComponent("Infuse", isDirectory: true)
+try SafeCacheManager(cacheRoot: missingCacheRoot, allowedParent: missingCacheSupport).clear()
+let createdCacheItems = try? FileManager.default.contentsOfDirectory(atPath: missingCacheRoot.path)
+check(createdCacheItems?.isEmpty == true, "缓存根目录及其父目录缺失时应创建空的缓存根目录")
 check(!SafeCacheManager.isDescendant(temporaryRoot, of: temporaryRoot), "不允许清理父目录本身")
 check(
     !SafeCacheManager.isDescendant(
@@ -237,6 +264,8 @@ for root in [linkedCache, linkedCache.appendingPathComponent("Child")] {
     } catch SafeCacheError.unsafePath {}
 }
 check(FileManager.default.fileExists(atPath: sentinel.path), "符号链接不能导致外部文件被删除")
+check(!FileManager.default.fileExists(atPath: outside.appendingPathComponent("Child").path),
+      "不能通过中间目录的符号链接在外部创建缓存根目录")
 let externalCache = outside.appendingPathComponent("Cache")
 try FileManager.default.createDirectory(at: externalCache, withIntermediateDirectories: true)
 let externalCacheSentinel = externalCache.appendingPathComponent("keep.txt")
@@ -261,6 +290,22 @@ let nestedLink = paths.cacheDirectory.appendingPathComponent("ExternalLink")
 try FileManager.default.createSymbolicLink(at: nestedLink, withDestinationURL: outside)
 try cacheManager.clear()
 check(FileManager.default.fileExists(atPath: sentinel.path), "缓存内链接只能删除链接本身")
+try paths.prepare()
+let mountCacheSample = paths.mountCacheDirectory.appendingPathComponent("keep.txt")
+try Data("keep mount cache".utf8).write(to: mountCacheSample)
+let webDAVNestedCache = paths.infuseCacheDirectory.appendingPathComponent("nested")
+try FileManager.default.createDirectory(at: webDAVNestedCache, withIntermediateDirectories: false)
+let webDAVCacheSample = webDAVNestedCache.appendingPathComponent(".sample.bin")
+try Data("WebDAV cache".utf8).write(to: webDAVCacheSample)
+try FileManager.default.createSymbolicLink(at: webDAVNestedCache.appendingPathComponent("ExternalLink"),
+                                           withDestinationURL: outside)
+try SafeCacheManager(cacheRoot: paths.infuseCacheDirectory, allowedParent: paths.supportDirectory).clear()
+let remainingWebDAVItems = try FileManager.default.contentsOfDirectory(atPath: paths.infuseCacheDirectory.path)
+check(remainingWebDAVItems.isEmpty, "WebDAV 缓存必须清空，包括隐藏文件和符号链接")
+let preservedMountCache = try Data(contentsOf: mountCacheSample)
+let preservedOutside = try Data(contentsOf: sentinel)
+check(preservedMountCache == Data("keep mount cache".utf8) && preservedOutside == Data("keep".utf8),
+      "WebDAV 缓存清理不能影响挂载缓存或符号链接指向的外部文件")
 try SafeCacheManager(cacheRoot: paths.cacheDirectory, allowedParent: URL(fileURLWithPath: temporaryRoot.path, isDirectory: false)).validateRoot()
 let hiddenCache = paths.cacheDirectory.appendingPathComponent(".hidden.bin")
 try Data(repeating: 0x42, count: 8192).write(to: hiddenCache)

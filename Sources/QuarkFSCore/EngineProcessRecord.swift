@@ -9,12 +9,14 @@ public struct EngineProcessRecord: Codable, Equatable, Sendable {
     public let pid: Int32
     public let startSeconds: UInt64
     public let startMicroseconds: UInt64
+    public let cacheProfile: CacheProfile?
 
-    public init?(runningProcess pid: Int32) {
+    public init?(runningProcess pid: Int32, cacheProfile: CacheProfile? = nil) {
         guard let info = Self.bsdInfo(pid) else { return nil }
         self.pid = pid
         startSeconds = info.pbi_start_tvsec
         startMicroseconds = info.pbi_start_tvusec
+        self.cacheProfile = cacheProfile
     }
 
     public func save(to url: URL) throws {
@@ -33,28 +35,31 @@ public struct EngineProcessRecord: Codable, Equatable, Sendable {
     /// when a leftover engine was stopped. An engine still owned by a running
     /// app is never touched.
     public static func stopOrphan(recordAt url: URL, requiredArgument: String) async -> Bool {
-        guard let record = load(from: url) else {
-            try? FileManager.default.removeItem(at: url)
-            return false
+        let result = await load(from: url)?.stopIfOrphan(requiredArgument: requiredArgument) ?? .inactive
+        if result != .stillRunning { try? FileManager.default.removeItem(at: url) }
+        return result == .stopped
+    }
+
+    public enum OrphanStopResult: Equatable, Sendable {
+        case inactive, stopped, stillRunning
+    }
+
+    /// Leaves the record in place so app recovery can finish cleanup after
+    /// the engine has exited, including across another interrupted recovery.
+    public func stopIfOrphan(requiredArgument: String) async -> OrphanStopResult {
+        guard let info = Self.bsdInfo(pid), matches(info), info.pbi_status != UInt32(SZOMB) else {
+            return .inactive
         }
-        guard let info = bsdInfo(record.pid), record.matches(info), info.pbi_status != UInt32(SZOMB) else {
-            try? FileManager.default.removeItem(at: url)
-            return false
-        }
-        guard info.pbi_ppid == 1 else { return false }
-        guard arguments(of: record.pid)?.contains(requiredArgument) == true else {
-            try? FileManager.default.removeItem(at: url)
-            return false
-        }
-        kill(record.pid, SIGTERM)
+        guard info.pbi_ppid == 1 else { return .stillRunning }
+        guard let arguments = Self.arguments(of: pid) else { return isAlive ? .stillRunning : .inactive }
+        guard arguments.contains(requiredArgument) else { return .inactive }
+        kill(pid, SIGTERM)
         for attempt in 0..<80 {
-            if !record.isAlive { break }
-            if attempt == 60 { kill(record.pid, SIGKILL) }
+            if !isAlive { return .stopped }
+            if attempt == 60 { kill(pid, SIGKILL) }
             try? await Task.sleep(for: .milliseconds(50))
         }
-        let stopped = !record.isAlive
-        if stopped { try? FileManager.default.removeItem(at: url) }
-        return stopped
+        return isAlive ? .stillRunning : .stopped
     }
 
     var isAlive: Bool {
