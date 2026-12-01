@@ -73,6 +73,10 @@ elif "webdav" in args:
     # record on SIGTERM whether the cache was still intact when we were stopped.
     cache_file = Path(args[args.index("--cache-dir") + 1]) / "fixture-open-file"
     cache_file.parent.mkdir(parents=True, exist_ok=True)
+    if (support / "crash-helper-engine").exists():
+        crash_sample = cache_file.with_name("crash-cache-sample")
+        state = "cache-present" if crash_sample.exists() else "cache-missing"
+        (support / "webdav-crash-cache-at-start").write_text(state)
     cache_handle = open(cache_file, "w")
 
     def stop(*_):

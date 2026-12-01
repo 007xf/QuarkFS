@@ -363,13 +363,18 @@ struct RenderUpdateSnapshots {
                 unmount: URL(fileURLWithPath: "/usr/bin/true"),
                 macFUSEStatus: { (true, true) }
             )
-            let transport = SnapshotTransport(mode: .release(tag: "v1.2.0", publishedAt: "2026-11-24T10:00:00Z", body: ""))
+            let infoPlist = try Data(contentsOf: URL(fileURLWithPath: "Resources/Info.plist"))
+            let bundleInfo = try PropertyListSerialization.propertyList(from: infoPlist, format: nil) as? [String: Any]
+            guard let version = bundleInfo?["CFBundleShortVersionString"] as? String else {
+                throw NSError(domain: "Snapshots", code: 32, userInfo: [NSLocalizedDescriptionKey: "Missing app version in Resources/Info.plist"])
+            }
+            let transport = SnapshotTransport(mode: .release(tag: "v\(version)", publishedAt: "2026-11-24T10:00:00Z", body: ""))
             let model = AppModel(
                 credentialStore: SnapshotCredentials(),
                 defaults: defaults,
                 paths: paths,
                 system: system,
-                runningVersion: "1.2.0",
+                runningVersion: version,
                 updateClock: { clockDate },
                 openURL: { _ in },
                 updateTransport: transport.makeTransport()

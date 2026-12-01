@@ -17,17 +17,24 @@ public enum CacheProfile: String, Codable, CaseIterable, Identifiable, Sendable 
 
     public var summary: String {
         switch self {
-        case .zeroResidual: "视频块不写入磁盘，每个打开文件使用 256 MB 内存预读"
-        case .balanced: "每条连接约 5 GB 磁盘缓存，每个打开文件使用 512 MB 内存预读"
-        case .performance: "每条连接约 20 GB 磁盘缓存，每个打开文件使用 1 GB 内存预读"
+        case .zeroResidual: "磁盘挂载不会把视频数据写入磁盘，每个打开文件最多使用 256 MiB 内存预读。WebDAV 使用约 2 GiB 的临时磁盘缓存，文件关闭约一分钟后清理，服务停止时清空。"
+        case .balanced: "磁盘挂载与 WebDAV 各使用约 5 GiB 磁盘缓存，每个打开文件使用 16 MiB 内存缓冲。挂载额外预读 256 MiB 到磁盘，WebDAV 不额外预读到磁盘。"
+        case .performance: "磁盘挂载与 WebDAV 各使用约 20 GiB 磁盘缓存，每个打开文件使用 16 MiB 内存缓冲。挂载额外预读 512 MiB 到磁盘，WebDAV 不额外预读到磁盘。"
         }
     }
 
     public var bufferSize: String {
         switch self {
         case .zeroResidual: "256M"
-        case .balanced: "512M"
-        case .performance: "1G"
+        case .balanced, .performance: "16M"
+        }
+    }
+
+    var mountReadAhead: String? {
+        switch self {
+        case .zeroResidual: nil
+        case .balanced: "256M"
+        case .performance: "512M"
         }
     }
 

@@ -78,6 +78,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var isBusy = false
     @Published private(set) var isChecking = false
     @Published private(set) var infuseBridgeDetail = "尚未运行"
+    @Published private(set) var bridgeCacheCleanupIssue: String?
     /// The latest read failure an engine logged, such as Quark refusing a
     /// large file; nil until one occurs after an engine starts.
     @Published private(set) var readIssue: String?
@@ -119,14 +120,14 @@ final class AppModel: ObservableObject {
     private var updateScheduleTask: Task<Void, Never>?
     private var wakeCheckTask: Task<Void, Never>?
     private var wakeObserver: NSObjectProtocol?
+    private var previousCacheProfile: CacheProfile
     private var engineProcess: Process?
     /// A mount engine that unmount or quit is stopping on purpose. Its
     /// termination can be handled after that operation has already finished.
     private var intentionallyStoppedEngine: Process?
     private var infuseBridgeProcess: Process?
-    /// The bridge being stopped on purpose. Its termination handler can run
-    /// before the stop returns and must not report the exit as a failure.
-    private var stoppingBridgeProcess: Process?
+    /// A deliberate stop and the termination handler share one stop operation.
+    private var bridgeStopTask: Task<Bool, Never>?
     private var outputPipe: Pipe?
     private var errorPipe: Pipe?
     private var mountDiagnostics: MountAttemptDiagnostics?
@@ -143,6 +144,7 @@ final class AppModel: ObservableObject {
     private var isShuttingDown = false
     private var preflightRevision = 0
     private let settingsKey = "QuarkFS.settings.v1"
+    private let bridgeCacheCleanupKey = "QuarkFS.bridgeCacheCleanupPending"
     private let shortcutsKey = "QuarkFS.shortcuts.v1"
     private let updateKey = "QuarkFS.update.v1"
 
@@ -196,6 +198,7 @@ final class AppModel: ObservableObject {
             initialSettings = AppSettings()
         }
         settings = initialSettings
+        previousCacheProfile = initialSettings.profile
         previousAutomaticUpdateCheck = initialSettings.automaticUpdateCheck
         if let data = defaults.data(forKey: shortcutsKey),
            let decoded = try? JSONDecoder().decode(ShortcutPreferences.self, from: data) {
@@ -486,11 +489,22 @@ final class AppModel: ObservableObject {
         } == true
         let autoCheckTurnedOn = !previousAutomaticUpdateCheck && settings.automaticUpdateCheck
         previousAutomaticUpdateCheck = settings.automaticUpdateCheck
+        let switchedToZeroResidual = previousCacheProfile != .zeroResidual && settings.profile == .zeroResidual
+        previousCacheProfile = settings.profile
+        if switchedToZeroResidual {
+            defaults.set(true, forKey: bridgeCacheCleanupKey)
+        }
         if let data = try? JSONEncoder().encode(settings) {
             defaults.set(data, forKey: settingsKey)
         }
         if shouldRestartBridge {
             await restartInfuseBridge()
+        } else if switchedToZeroResidual, !isBusy, !isShuttingDown {
+            isBusy = true
+            defer { isBusy = false }
+            if await stopInfuseBridge() {
+                _ = await recoverPreviousInfuseBridge()
+            }
         }
         if autoCheckTurnedOn {
             Task { @MainActor [weak self] in
@@ -895,6 +909,8 @@ final class AppModel: ObservableObject {
             )
             try await Task.detached { try manager.clear() }.value
             try paths.prepare()
+            defaults.removeObject(forKey: bridgeCacheCleanupKey)
+            bridgeCacheCleanupIssue = nil
             cacheBytes = 0
             appendLog("QuarkFS 磁盘缓存已清理")
         } catch {
@@ -932,14 +948,7 @@ final class AppModel: ObservableObject {
 
     private func startInfuseBridge() async {
         guard infuseBridgeProcess?.isRunning != true else { return }
-
-        // An engine left running by a crashed or force-quit QuarkFS still
-        // serves the drive with the cookie it holds in memory and holds the
-        // port. Stop it first, even when logged out or without a usable engine.
-        if await EngineProcessRecord.stopOrphan(recordAt: paths.webDAVEngineRecord,
-                                                requiredArgument: paths.runtimeConfig.path) {
-            appendLog("已停止上次异常退出后遗留的 Infuse 连接引擎")
-        }
+        guard await recoverPreviousInfuseBridge() else { return }
 
         await refreshPreflight()
         guard preflight.hasCredential,
@@ -973,22 +982,21 @@ final class AppModel: ObservableObject {
             process.terminationHandler = { [weak self] terminated in
                 Task { @MainActor [weak self] in
                     guard let self, self.infuseBridgeProcess === terminated,
-                          self.stoppingBridgeProcess !== terminated else { return }
-                    try? FileManager.default.removeItem(at: self.paths.webDAVEngineRecord)
-                    self.infuseBridgeProcess = nil
-                    self.infuseBridgeRunning = false
-                    self.infuseBridgeActive = false
-                    self.infuseBridgeSettings = nil
-                    self.infuseBridgeDetail = "连接已停止（代码 \(terminated.terminationStatus)），请重新启动并检查端口或登录状态"
-                    self.appendLog(self.infuseBridgeDetail)
+                          self.bridgeStopTask == nil else { return }
+                    _ = await self.stopInfuseBridge(terminated, unexpectedExit: true)
                 }
             }
 
             try process.run()
-            try? EngineProcessRecord(runningProcess: process.processIdentifier)?.save(to: paths.webDAVEngineRecord)
             infuseBridgeProcess = process
             infuseBridgeActive = true
             infuseBridgeSettings = bridgeSettings
+            try? EngineProcessRecord(runningProcess: process.processIdentifier, cacheProfile: bridgeSettings.profile)?
+                .save(to: paths.webDAVEngineRecord)
+            if bridgeCacheCleanupIssue != nil {
+                let expiry = bridgeSettings.profile == .zeroResidual ? "，引擎仍按 60 秒最大闲置时间清理缓存" : ""
+                appendLog("本机连接缓存重试清理失败，已启动连接\(expiry)")
+            }
             infuseBridgeDetail = "正在检查本机连接…"
             readIssue = nil
             bridgeLogMonitor?.cancel()
@@ -1016,13 +1024,13 @@ final class AppModel: ObservableObject {
                     return
                 }
                 if case .failed(let detail) = health {
-                    _ = await stopInfuseBridge()
+                    guard await stopInfuseBridge() else { return }
                     infuseBridgeDetail = detail
                     appendLog(detail)
                     return
                 }
             }
-            _ = await stopInfuseBridge()
+            guard await stopInfuseBridge() else { return }
             infuseBridgeDetail = "启动超时，请检查 \(bridgeSettings.infusePort) 端口和夸克登录状态后重试"
             appendLog(infuseBridgeDetail)
         } catch {
@@ -1033,27 +1041,89 @@ final class AppModel: ObservableObject {
     }
 
     private func stopInfuseBridge() async -> Bool {
+        if let bridgeStopTask { return await bridgeStopTask.value }
         guard let process = infuseBridgeProcess else {
             infuseBridgeRunning = false
             infuseBridgeActive = false
             return true
         }
-        infuseBridgeDetail = "正在停止本机连接…"
-        stoppingBridgeProcess = process
-        let stopped = await ProcessRunner.stop(process)
-        stoppingBridgeProcess = nil
-        guard stopped else {
-            infuseBridgeDetail = "无法停止本机连接，已保留缓存，请重试"
-            appendLog(infuseBridgeDetail)
-            return false
+        return await stopInfuseBridge(process, unexpectedExit: false)
+    }
+
+    private func stopInfuseBridge(_ process: Process, unexpectedExit: Bool) async -> Bool {
+        let task = Task { @MainActor in
+            defer { bridgeStopTask = nil }
+            if !unexpectedExit {
+                infuseBridgeDetail = "正在停止本机连接…"
+                guard await ProcessRunner.stop(process) else {
+                    infuseBridgeDetail = "无法停止本机连接，已保留缓存，请重试"
+                    appendLog(infuseBridgeDetail)
+                    return false
+                }
+            }
+
+            infuseBridgeRunning = false
+            bridgeLogMonitor?.cancel()
+            bridgeLogMonitor = nil
+            if infuseBridgeSettings?.profile == .zeroResidual {
+                await clearStoppedBridgeCache()
+            }
+            guard infuseBridgeProcess === process else { return false }
+            try? FileManager.default.removeItem(at: paths.webDAVEngineRecord)
+            infuseBridgeProcess = nil
+            infuseBridgeSettings = nil
+            infuseBridgeActive = false
+            if unexpectedExit {
+                infuseBridgeDetail = "连接已停止（代码 \(process.terminationStatus)），请重新启动并检查端口或登录状态"
+                appendLog(infuseBridgeDetail)
+            } else {
+                infuseBridgeDetail = "尚未运行"
+            }
+            return true
+        }
+        bridgeStopTask = task
+        return await task.value
+    }
+
+    private func recoverPreviousInfuseBridge() async -> Bool {
+        // Stop a recorded leftover before clearing its cache, even when signed out.
+        if let previousEngine = EngineProcessRecord.load(from: paths.webDAVEngineRecord) {
+            switch await previousEngine.stopIfOrphan(requiredArgument: paths.runtimeConfig.path) {
+            case .stopped:
+                appendLog("已停止上次异常退出后遗留的 Infuse 连接引擎")
+            case .stillRunning:
+                infuseBridgeDetail = "上次的 Infuse 连接引擎尚未停止，已保留缓存，请重试"
+                appendLog(infuseBridgeDetail)
+                return false
+            case .inactive:
+                break
+            }
+            // Older records lack a profile. Use the current selection for them.
+            if (previousEngine.cacheProfile ?? settings.profile) == .zeroResidual {
+                defaults.set(true, forKey: bridgeCacheCleanupKey)
+            }
+        }
+        if defaults.bool(forKey: bridgeCacheCleanupKey) {
+            await clearStoppedBridgeCache()
         }
         try? FileManager.default.removeItem(at: paths.webDAVEngineRecord)
-        infuseBridgeProcess = nil
-        infuseBridgeRunning = false
-        infuseBridgeActive = false
-        infuseBridgeSettings = nil
-        infuseBridgeDetail = "尚未运行"
         return true
+    }
+
+    private func clearStoppedBridgeCache() async {
+        // The retry must outlive this engine record and a normal app quit.
+        defaults.set(true, forKey: bridgeCacheCleanupKey)
+        let manager = SafeCacheManager(cacheRoot: paths.infuseCacheDirectory, allowedParent: paths.supportDirectory)
+        do {
+            try await Task.detached { try manager.clear() }.value
+            defaults.removeObject(forKey: bridgeCacheCleanupKey)
+            bridgeCacheCleanupIssue = nil
+            refreshCacheUsage()
+        } catch {
+            let issue = "无法清理本机连接缓存：\(error.localizedDescription)"
+            bridgeCacheCleanupIssue = issue
+            appendLog(issue)
+        }
     }
 
     private func prepareMountDirectory() throws {
@@ -1151,6 +1221,8 @@ final class AppModel: ObservableObject {
         if unmounted {
             RuntimeConfiguration.remove(at: paths.runtimeConfig)
         }
+        // Keep the existing quit policy for the app's whole cache, separate
+        // from the zero-residual WebDAV cleanup when its engine stops.
         if settings.profile == .zeroResidual || settings.autoCleanup {
             let manager = SafeCacheManager(cacheRoot: paths.cacheDirectory, allowedParent: paths.supportDirectory)
             try? await Task.detached { try manager.clear() }.value

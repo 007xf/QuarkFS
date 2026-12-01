@@ -64,16 +64,21 @@ with tempfile.TemporaryDirectory(prefix="QuarkFS-Engine-") as folder:
     source.mkdir()
     content = bytes(range(256)) * 4096
     (source / "sample.bin").write_bytes(content)
-    for mode, limit in [("off", None), ("full", "5G"), ("full", "20G")]:
+    # Check that the engine accepts the WebDAV flags for each profile with
+    # auto-cleanup disabled. The Swift smoke tests check the actual plans.
+    for profile, limit, max_age in [
+        ("zeroResidual", "2G", "60s"), ("balanced", "5G", "24h"), ("performance", "20G", "24h")
+    ]:
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             port = probe.getsockname()[1]
-        log_file = root / f"WebDAV-{mode}-{limit or 'off'}.log"
+        log_file = root / f"WebDAV-{profile}.log"
         args = [engine, "serve", "webdav", str(source), "--config", "/dev/null",
-                "--addr", f"127.0.0.1:{port}", "--read-only", "--vfs-cache-mode", mode,
-                "--cache-dir", str(root / f"Cache-{limit or 'off'}"), "--log-file", str(log_file)] + LOG_OPTIONS
-        if limit:
-            args += ["--vfs-cache-max-size", limit]
+                "--addr", f"127.0.0.1:{port}", "--read-only", "--vfs-cache-mode", "full",
+                "--buffer-size", "16M", "--vfs-read-ahead", "0",
+                "--vfs-read-chunk-size", "16M", "--vfs-read-chunk-size-limit", "256M", "--dir-cache-time", "10m",
+                "--vfs-cache-max-size", limit, "--vfs-cache-poll-interval", "15s", "--vfs-cache-max-age", max_age,
+                "--cache-dir", str(root / f"Cache-{profile}"), "--log-file", str(log_file)] + LOG_OPTIONS
         # Credentials travel in the environment, as QuarkFS passes them.
         environment = dict(OFFLINE, RCLONE_USER=USER, RCLONE_PASS=PASSWORD)
         process = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=environment)
@@ -101,7 +106,7 @@ with tempfile.TemporaryDirectory(prefix="QuarkFS-Engine-") as folder:
             assert request(port, "DELETE", "/sample.bin", headers=AUTH)[0] >= 400, "DELETE must be rejected"
             assert (source / "sample.bin").read_bytes() == content
             assert not (source / "new.bin").exists()
-            print(f"PASS: real WebDAV authentication, listing, byte range, read-only protection and log options ({mode}, {limit})", flush=True)
+            print(f"PASS: real WebDAV authentication, listing, byte range, read-only protection and log options ({profile})", flush=True)
         finally:
             stop(process)
 

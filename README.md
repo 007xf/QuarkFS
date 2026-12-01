@@ -17,9 +17,14 @@ Infuse ────────────────────────�
 
 _Main window with the Finder disk mounted and the local Infuse connection ready. The app interface shown in the pictures is in Simplified Chinese; the Chinese labels are given in parentheses below where you need to find a button._
 
-The second path exists because Infuse does not accept a macFUSE folder as a media source. The WebDAV server binds to the loopback address only, so it is not reachable from the local network. It requires a user name and a password generated on this Mac, so other users, sandboxed apps and web pages cannot read it anonymously. QuarkFS stops the bridge process when it quits, and stops a leftover bridge the next time it starts after a crash.
+The second path exists because Infuse does not accept a macFUSE folder as a media source. The WebDAV server binds to the loopback address only, so it is not reachable from the local network. It requires a user name and a password generated on this Mac, so other users, sandboxed apps and web pages cannot read it anonymously. QuarkFS stops the bridge process when it quits. After a crash, it uses its process record to stop a leftover bridge the next time you open QuarkFS.
 
 > **Security notice:** versions 1.0.0 to 1.1.2 served the local WebDAV without authentication. Upgrade to 1.1.3 or later. See [GHSA-vv59-62m4-xmr6](https://github.com/007xf/QuarkFS/security/advisories/GHSA-vv59-62m4-xmr6).
+
+## What's new in 1.2.1
+
+- WebDAV now uses smaller upstream read chunks and a smaller memory buffer. The Balanced and High performance mounts also use a smaller memory buffer and move read-ahead to disk. These changes aim to reduce the amount of intervening data a player has to wait for when seeking. Measured once on one account (High performance policy, local WebDAV): a forward seek of about 96 MiB inside an open file returned no data within 75 seconds on 1.2.0 and its first byte after 1.2 to 1.7 seconds on 1.2.1; the time to open a file, or to seek to a part that was never read, did not change, and the drive's own speed limits are not affected. Other policies and other players have not been measured.
+- **Short-lived cache in the default policy.** No residue now caches WebDAV reads on disk while the service is running. Cached video is cleared about a minute after the file closes, and the cache is emptied when the service stops.
 
 ## What's new in 1.2.0
 
@@ -120,7 +125,15 @@ Since 1.1.1, a second QuarkFS instance is blocked before any connection is set u
 
 ## Cache and security boundaries
 
-Both the mount and the WebDAV server are read-only and refuse writes to the drive. The two read paths use separate cache folders. Each applies its own soft limit, about 5 GB for "Balanced" and about 20 GB for "High performance", and read-ahead memory is counted per open file. A file being read can exceed the soft limit. When the cache policy changes, the local WebDAV restarts safely with the new settings.
+Both the mount and the WebDAV server are read-only and refuse writes to the drive. They use separate cache folders.
+
+| Policy | Finder mount | WebDAV |
+| --- | --- | --- |
+| No residue (default) | No video data written to disk. 256 MiB of memory read-ahead per open file. | About 2 GiB of short-lived disk cache and a 16 MiB memory buffer per open file. |
+| Balanced | About 5 GiB of disk cache, a 16 MiB memory buffer per open file, and 256 MiB of disk read-ahead. | About 5 GiB of disk cache and a 16 MiB memory buffer per open file. |
+| High performance | About 20 GiB of disk cache, a 16 MiB memory buffer per open file, and 512 MiB of disk read-ahead. | About 20 GiB of disk cache and a 16 MiB memory buffer per open file. |
+
+All three WebDAV policies cache the ranges the player asks for without adding disk read-ahead. The cache size limits apply to each service separately. A file being read can exceed the soft limit. Changing the cache policy restarts a running WebDAV service with the new settings. Choosing No residue while WebDAV is stopped clears its cache.
 
 ```text
 ~/Library/Application Support/com.holmes.QuarkFS
@@ -132,7 +145,8 @@ Both the mount and the WebDAV server are read-only and refuse writes to the driv
 ```
 
 - The runtime configuration is kept in a folder only the current user can access. It is deleted on a normal quit, and on the next launch after a crash.
-- With automatic cleaning or the "No residue" policy, the disk cache is cleared on quit as well.
+- No residue clears WebDAV video data about a minute after the file closes, regardless of the automatic cleaning setting. QuarkFS empties that WebDAV cache on stop, restart, sign-out or quit. After a crash or forced quit, it uses the process record to recover and clean the cache the next time you open QuarkFS. If cleaning fails, QuarkFS reports and logs the error and retries the next time WebDAV starts.
+- Balanced and High performance keep the WebDAV cache when the service stops. Cached files expire after the configured delay with automatic cleaning enabled, or after 24 hours with it disabled. QuarkFS also clears its disk caches on quit when automatic cleaning is enabled.
 - The cache cleaner refuses symbolic links at the root or in intermediate folders, so it cannot delete outside its own directory.
 - If the mounted disk is in use and cannot be unmounted, the app cancels quitting and keeps the connection.
 - During QR login the cookies are held in a separate in-memory store. They are saved to the Keychain only after the drive session has been verified.

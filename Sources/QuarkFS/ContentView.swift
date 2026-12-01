@@ -15,6 +15,9 @@ struct ContentView: View {
                     if case .failed(let message) = model.status {
                         warning(message)
                     }
+                    if let issue = model.bridgeCacheCleanupIssue {
+                        warning(issue)
+                    }
                     if let release = model.automaticUpdateBanner {
                         updateBanner(release)
                     }
@@ -291,12 +294,10 @@ struct ContentView: View {
                         .disabled(!model.canClearCache)
                 }
 
-                if model.settings.profile != .zeroResidual {
-                    Text("磁盘挂载与 Infuse 分别计算缓存上限。正在播放的文件可能超过上限；清理缓存会短暂中断 Infuse 连接。最省空间请使用“零残留”。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
+                Text("正在播放的文件可能超过缓存上限。清理全部缓存会短暂中断 Infuse 连接。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding(6)
         } label: {

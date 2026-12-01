@@ -21,6 +21,14 @@ public enum EngineLogOptions {
     ]
 }
 
+private func vfsCacheLimitArguments(settings: AppSettings, limit: String, fixedMaxAge: String? = nil) -> [String] {
+    [
+        "--vfs-cache-max-size", limit,
+        "--vfs-cache-poll-interval", "15s",
+        "--vfs-cache-max-age", fixedMaxAge ?? (settings.autoCleanup ? "\(max(15, settings.cleanupDelaySeconds))s" : "24h")
+    ]
+}
+
 public enum MountPlanBuilder {
     public static func make(
         settings: AppSettings,
@@ -43,13 +51,13 @@ public enum MountPlanBuilder {
             "--log-file", paths.logFile.path
         ] + EngineLogOptions.arguments
 
+        // In full mode the memory buffer also sets the downloader reuse window.
+        // Read ahead on disk to keep that window small for seeks.
+        if let readAhead = settings.profile.mountReadAhead {
+            arguments += ["--vfs-read-ahead", readAhead]
+        }
         if let limit = settings.profile.diskCacheLimit {
-            arguments.append(contentsOf: [
-                "--vfs-cache-max-size", limit,
-                "--vfs-cache-poll-interval", "15s",
-                "--vfs-cache-max-age",
-                settings.autoCleanup ? "\(max(15, settings.cleanupDelaySeconds))s" : "24h"
-            ])
+            arguments += vfsCacheLimitArguments(settings: settings, limit: limit)
         }
 
         return MountPlan(command: command, arguments: arguments)
@@ -58,26 +66,25 @@ public enum MountPlanBuilder {
 
 public enum InfusePlanBuilder {
     public static func make(settings: AppSettings, paths: AppPaths) -> [String] {
-        var arguments = [
+        let arguments = [
             "--config", paths.runtimeConfig.path,
             "serve", "webdav", "quark:",
             "--addr", "127.0.0.1:\(settings.infusePort)",
             "--read-only",
             "--cache-dir", paths.infuseCacheDirectory.path,
-            "--vfs-cache-mode", settings.profile.vfsCacheMode,
-            "--buffer-size", settings.profile.bufferSize,
+            "--vfs-cache-mode", "full",
+            "--buffer-size", "16M",
+            "--vfs-read-ahead", "0",
+            "--vfs-read-chunk-size", "16M",
+            "--vfs-read-chunk-size-limit", "256M",
+            "--dir-cache-time", "10m",
             "--log-file", paths.webDAVLogFile.path
         ] + EngineLogOptions.arguments
 
-        if let limit = settings.profile.diskCacheLimit {
-            arguments.append(contentsOf: [
-                "--vfs-cache-max-size", limit,
-                "--vfs-cache-poll-interval", "15s",
-                "--vfs-cache-max-age",
-                settings.autoCleanup ? "\(max(15, settings.cleanupDelaySeconds))s" : "24h"
-            ])
-        }
-
-        return arguments
+        return arguments + vfsCacheLimitArguments(
+            settings: settings,
+            limit: settings.profile.diskCacheLimit ?? "2G",
+            fixedMaxAge: settings.profile == .zeroResidual ? "60s" : nil
+        )
     }
 }
