@@ -23,7 +23,7 @@ The second path exists because Infuse does not accept a macFUSE folder as a medi
 
 ## What's new in 1.2.1
 
-- WebDAV now uses smaller upstream read chunks and a smaller memory buffer. The Balanced and High performance mounts also use a smaller memory buffer and move read-ahead to disk. These changes aim to reduce the amount of intervening data a player has to wait for when seeking. Playback startup and seek times still need to be measured on a real drive.
+- WebDAV now uses smaller upstream read chunks and a smaller memory buffer. The Balanced and High performance mounts also use a smaller memory buffer and move read-ahead to disk. These changes aim to reduce the amount of intervening data a player has to wait for when seeking. Measured once on one account (High performance policy, local WebDAV): a forward seek of about 96 MiB inside an open file returned no data within 75 seconds on 1.2.0 and its first byte after 1.2 to 1.7 seconds on 1.2.1; the time to open a file, or to seek to a part that was never read, did not change, and the drive's own speed limits are not affected. Other policies and other players have not been measured.
 - **Short-lived cache in the default policy.** No residue now caches WebDAV reads on disk while the service is running. Cached video is cleared about a minute after the file closes, and the cache is emptied when the service stops.
 
 ## What's new in 1.2.0
