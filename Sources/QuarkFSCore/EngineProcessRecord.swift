@@ -11,23 +11,55 @@ public struct EngineProcessRecord: Codable, Equatable, Sendable {
     public let startMicroseconds: UInt64
     public let cacheProfile: CacheProfile?
 
-    public init?(runningProcess pid: Int32, cacheProfile: CacheProfile? = nil) {
+    /// Discovery hints only, never proof of listener ownership or service readiness.
+    public let listenerPort: Int?
+    public let version: String?
+    /// Advice for one player's active file reads, not a measured upstream capacity.
+    /// An absent or unrecognized hint must never authorize additional streams.
+    public let maxConcurrentStreams: Int?
+
+    public init?(runningProcess pid: Int32, cacheProfile: CacheProfile? = nil,
+                 listenerPort: Int? = nil, version: String? = nil) {
         guard let info = Self.bsdInfo(pid) else { return nil }
         self.pid = pid
         startSeconds = info.pbi_start_tvsec
         startMicroseconds = info.pbi_start_tvusec
         self.cacheProfile = cacheProfile
+        self.listenerPort = listenerPort
+        self.version = version
+        maxConcurrentStreams = listenerPort.map { (1024...65535).contains($0) } == true ? 1 : nil
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case pid, startSeconds, startMicroseconds, cacheProfile, listenerPort, version, maxConcurrentStreams
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        pid = try c.decode(Int32.self, forKey: .pid)
+        startSeconds = try c.decode(UInt64.self, forKey: .startSeconds)
+        startMicroseconds = try c.decode(UInt64.self, forKey: .startMicroseconds)
+        cacheProfile = try c.decodeIfPresent(CacheProfile.self, forKey: .cacheProfile)
+        // A future/unknown display or scheduling hint cannot invalidate the process
+        // identity required for orphan recovery. None of these fields grant trust.
+        listenerPort = (try? c.decode(Int.self, forKey: .listenerPort)).flatMap {
+            (1024...65535).contains($0) ? $0 : nil
+        }
+        version = try? c.decode(String.self, forKey: .version)
+        maxConcurrentStreams = listenerPort != nil && (try? c.decode(Int.self, forKey: .maxConcurrentStreams)) == 1 ? 1 : nil
     }
 
     public func save(to url: URL) throws {
-        try JSONEncoder().encode(self).write(to: url, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        try PrivateStateFile.publish(JSONEncoder().encode(self), to: url)
     }
 
     public static func load(from url: URL) -> EngineProcessRecord? {
-        guard let data = try? Data(contentsOf: url) else { return nil }
+        guard let data = try? PrivateStateFile.read(url) else { return nil }
         return try? JSONDecoder().decode(EngineProcessRecord.self, from: data)
     }
+
+    /// A record is one file. Never recursively remove an unexpected directory.
+    public static func remove(at url: URL) { _ = unlink(url.path) }
 
     /// Stops the recorded engine only when it is still the recorded process,
     /// its app is gone (launchd adopted it) and its arguments contain
@@ -36,7 +68,7 @@ public struct EngineProcessRecord: Codable, Equatable, Sendable {
     /// app is never touched.
     public static func stopOrphan(recordAt url: URL, requiredArgument: String) async -> Bool {
         let result = await load(from: url)?.stopIfOrphan(requiredArgument: requiredArgument) ?? .inactive
-        if result != .stillRunning { try? FileManager.default.removeItem(at: url) }
+        if result != .stillRunning { remove(at: url) }
         return result == .stopped
     }
 
@@ -47,6 +79,12 @@ public struct EngineProcessRecord: Codable, Equatable, Sendable {
     /// Leaves the record in place so app recovery can finish cleanup after
     /// the engine has exited, including across another interrupted recovery.
     public func stopIfOrphan(requiredArgument: String) async -> OrphanStopResult {
+        // Once cleanup begins, cancellation must not collapse the timed TERM grace
+        // period into a tight loop that immediately sends KILL.
+        await Task.detached { await self.stopOrphanToCompletion(requiredArgument: requiredArgument) }.value
+    }
+
+    private func stopOrphanToCompletion(requiredArgument: String) async -> OrphanStopResult {
         guard let info = Self.bsdInfo(pid), matches(info), info.pbi_status != UInt32(SZOMB) else {
             return .inactive
         }
@@ -60,6 +98,35 @@ public struct EngineProcessRecord: Codable, Equatable, Sendable {
             try? await Task.sleep(for: .milliseconds(50))
         }
         return isAlive ? .stillRunning : .stopped
+    }
+
+    /// Inspect only this recorded process, not the system's process list. A bound port,
+    /// an unrelated listener or a child that has not finished starting is not readiness.
+    /// The WebDAV service is configured to bind exactly IPv4 127.0.0.1, never a wildcard.
+    public func ownsLoopbackListener(port: Int) -> Bool {
+        guard (1024...65535).contains(port), isAlive else { return false }
+        let needed = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+        let stride = MemoryLayout<proc_fdinfo>.stride
+        guard needed > 0, needed <= 8 * 1024 * 1024 else { return false }
+        var descriptors = Array(repeating: proc_fdinfo(), count: Int(needed) / stride + 16)
+        let used = descriptors.withUnsafeMutableBytes {
+            proc_pidinfo(pid, PROC_PIDLISTFDS, 0, $0.baseAddress, Int32($0.count))
+        }
+        guard used > 0, Int(used) % stride == 0, Int(used) / stride <= descriptors.count else { return false }
+        for fd in descriptors.prefix(Int(used) / stride) where fd.proc_fdtype == PROX_FDTYPE_SOCKET {
+            var socket = socket_fdinfo()
+            let size = Int32(MemoryLayout<socket_fdinfo>.size)
+            guard proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDSOCKETINFO, &socket, size) == size else { continue }
+            let info = socket.psi
+            guard info.soi_family == AF_INET, info.soi_kind == SOCKINFO_TCP,
+                  info.soi_proto.pri_tcp.tcpsi_state == TSI_S_LISTEN else { continue }
+            let endpoint = info.soi_proto.pri_tcp.tcpsi_ini
+            if UInt16(truncatingIfNeeded: endpoint.insi_lport) == UInt16(port).bigEndian,
+               endpoint.insi_laddr.ina_46.i46a_addr4.s_addr == inet_addr("127.0.0.1") {
+                return isAlive
+            }
+        }
+        return false
     }
 
     var isAlive: Bool {

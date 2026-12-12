@@ -12,27 +12,44 @@ public enum SafeCacheError: LocalizedError {
 public struct SafeCacheManager: Sendable {
     private static let directoryOptions = O_RDONLY | O_DIRECTORY | O_CLOEXEC
 
+    private struct FileIdentity: Hashable {
+        let device: dev_t
+        let inode: ino_t
+    }
+
     public let cacheRoot: URL
     public let allowedParent: URL
 
     public init(cacheRoot: URL, allowedParent: URL) {
-        self.cacheRoot = cacheRoot.standardizedFileURL
-        self.allowedParent = allowedParent.standardizedFileURL
+        // RFC path normalization is lexical. standardizedFileURL may shorten
+        // /private/tmp to /tmp only for existing paths; after a clear that
+        // would give an existing parent and its missing child different roots.
+        // Do not resolve any links inside the app-owned path.
+        self.cacheRoot = cacheRoot.standardized
+        self.allowedParent = allowedParent.standardized
     }
 
     public func allocatedBytes() -> Int64 {
         guard (try? validateRoot()) != nil else { return 0 }
-        let keys: Set<URLResourceKey> = [.isRegularFileKey, .fileAllocatedSizeKey, .totalFileAllocatedSizeKey]
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .fileAllocatedSizeKey, .totalFileAllocatedSizeKey, .linkCountKey]
         guard let enumerator = FileManager.default.enumerator(
             at: cacheRoot,
             includingPropertiesForKeys: Array(keys),
             options: []
         ) else { return 0 }
 
+        // Keep identities only for multiply-linked files. Sparse files must
+        // still contribute their allocated blocks rather than their logical size.
+        var linkedFiles = Set<FileIdentity>()
         var total: Int64 = 0
         for case let fileURL as URL in enumerator {
             guard let values = try? fileURL.resourceValues(forKeys: keys), values.isRegularFile == true else {
                 continue
+            }
+            if (values.linkCount ?? 1) > 1 {
+                var file = stat()
+                guard lstat(fileURL.path, &file) == 0, (file.st_mode & S_IFMT) == S_IFREG else { continue }
+                if !linkedFiles.insert(FileIdentity(device: file.st_dev, inode: file.st_ino)).inserted { continue }
             }
             total += Int64(values.totalFileAllocatedSize ?? values.fileAllocatedSize ?? 0)
         }
@@ -91,7 +108,7 @@ public struct SafeCacheManager: Sendable {
 
         // Keep the original filename bytes. Read the names before deleting
         // any entries so changing a directory cannot move the scan cursor.
-        var names: [[CChar]] = []
+        var names: [(bytes: [CChar], regular: Bool)] = []
         while true {
             errno = 0
             guard let entry = readdir(entries) else {
@@ -99,17 +116,25 @@ public struct SafeCacheManager: Sendable {
                 break
             }
             let length = Int(entry.pointee.d_namlen)
+            let regular = entry.pointee.d_type == DT_REG
             withUnsafePointer(to: &entry.pointee.d_name) { storage in
                 storage.withMemoryRebound(to: CChar.self, capacity: length + 1) { name in
                     if name[0] == 46 && (length == 1 || (length == 2 && name[1] == 46)) { return }
-                    names.append(Array(UnsafeBufferPointer(start: name, count: length + 1)))
+                    names.append((Array(UnsafeBufferPointer(start: name, count: length + 1)), regular))
                 }
             }
         }
 
         for name in names {
-            try name.withUnsafeBufferPointer { filename in
+            try name.bytes.withUnsafeBufferPointer { filename in
                 guard let address = filename.baseAddress else { return }
+                // A regular entry needs no failed O_DIRECTORY open. With flags
+                // zero unlinkat cannot remove a directory, even if the entry was
+                // replaced meanwhile. Unknown types retain the no-follow path.
+                if name.regular {
+                    if unlinkat(descriptor, address, 0) == 0 || errno == ENOENT { return }
+                    throw fileError()
+                }
                 let child = openat(descriptor, address, directoryOptions | O_NOFOLLOW)
                 if child >= 0 {
                     defer { close(child) }
@@ -138,7 +163,7 @@ public struct SafeCacheManager: Sendable {
     }
 
     public func validateRoot() throws {
-        guard Self.isDescendant(cacheRoot, of: allowedParent), cacheRoot != allowedParent else {
+        guard cacheRoot.isFileURL, allowedParent.isFileURL, Self.isDescendant(cacheRoot, of: allowedParent) else {
             throw SafeCacheError.unsafePath
         }
         // A lexical prefix alone permits Cache (or one of its parents) to be
@@ -156,8 +181,8 @@ public struct SafeCacheManager: Sendable {
     }
 
     public static func isDescendant(_ candidate: URL, of parent: URL) -> Bool {
-        let candidatePath = candidate.standardizedFileURL.path
-        let parentPath = parent.standardizedFileURL.path
-        return candidatePath.hasPrefix(parentPath.hasSuffix("/") ? parentPath : parentPath + "/")
+        let candidatePath = candidate.standardized.path
+        let parentPath = parent.standardized.path
+        return candidatePath != parentPath && candidatePath.hasPrefix(parentPath.hasSuffix("/") ? parentPath : parentPath + "/")
     }
 }

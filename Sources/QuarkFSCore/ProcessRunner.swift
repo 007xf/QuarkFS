@@ -3,23 +3,50 @@ import Darwin
 
 public enum ProcessRunnerError: LocalizedError {
     case timedOut
+    case outputTooLarge
+    case outputUnreadable
 
-    public var errorDescription: String? { "后台命令响应超时，请重试或检查文件系统引擎" }
+    public var errorDescription: String? {
+        switch self {
+        case .timedOut: "后台命令响应超时，请重试或检查文件系统引擎"
+        case .outputTooLarge: "后台命令输出超过大小上限，无法完整读取结果"
+        case .outputUnreadable: "无法完整读取后台命令的输出"
+        }
+    }
 }
 
 private final class ProcessOutput: @unchecked Sendable {
+    // The normal consumers need complete text (mount table, version, help). Never
+    // turn a truncated response into a successful but misleading command result.
+    private static let limit = 4 * 1024 * 1024  // per stream
     private let lock = NSLock()
-    private var data = Data()
+    private var result: Result<Data, ProcessRunnerError> = .success(Data())
 
-    func store(_ value: Data) {
-        lock.lock()
-        defer { lock.unlock() }
-        data = value
+    func drain(_ handle: FileHandle) {
+        defer { try? handle.close() }
+        var scratch = [UInt8](repeating: 0, count: 64 * 1024)
+        let value = scratch.withUnsafeMutableBufferPointer { buffer -> Result<Data, ProcessRunnerError> in
+            guard let base = buffer.baseAddress else { return .failure(.outputUnreadable) }
+            var data = Data()
+            var exceeded = false
+            while true {
+                let n = Darwin.read(handle.fileDescriptor, base, buffer.count)
+                if n == 0 { break }
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    return .failure(.outputUnreadable)
+                }
+                if exceeded { continue } // drain both pipes to EOF; do not deadlock the child
+                if n <= Self.limit - data.count { data.append(base, count: n) }
+                else { exceeded = true; data.removeAll(keepingCapacity: false) }
+            }
+            return exceeded ? .failure(.outputTooLarge) : .success(data)
+        }
+        lock.withLock { result = value }
     }
 
-    var text: String {
-        lock.lock()
-        defer { lock.unlock() }
+    func text() throws -> String {
+        let data = try lock.withLock { try result.get() }
         return String(decoding: data, as: UTF8.self)
     }
 }
@@ -72,8 +99,7 @@ public enum ProcessRunner {
         for (pipe, captured) in [(output, stdout), (error, stderr)] {
             readers.enter()
             DispatchQueue.global().async {
-                captured.store(pipe.fileHandleForReading.readDataToEndOfFile())
-                try? pipe.fileHandleForReading.close()
+                captured.drain(pipe.fileHandleForReading)
                 readers.leave()
             }
         }
@@ -94,15 +120,21 @@ public enum ProcessRunner {
         guard readers.wait(timeout: .now() + 1) == .success else {
             throw ProcessRunnerError.timedOut
         }
-        return ProcessResult(
+        return try ProcessResult(
             status: process.terminationStatus,
-            standardOutput: stdout.text,
-            standardError: stderr.text
+            standardOutput: stdout.text(),
+            standardError: stderr.text()
         )
     }
 
     /// Stop only a process owned by this app, without blocking the UI thread.
     public static func stop(_ process: Process) async -> Bool {
+        // Stopping is a transaction: a cancelled caller still owes the child its
+        // grace period (and the caller still waits for the actual cleanup result).
+        await Task.detached { await stopToCompletion(process) }.value
+    }
+
+    private static func stopToCompletion(_ process: Process) async -> Bool {
         guard process.isRunning else { return true }
         process.terminate()
         for _ in 0..<60 {

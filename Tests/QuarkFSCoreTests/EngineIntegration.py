@@ -13,10 +13,8 @@ import tempfile
 import time
 
 engine = str(pathlib.Path(sys.argv[1]).resolve())
-# Mirrors RuntimeConfiguration.quarkClientUserAgent and the runtime config format.
-QUARK_PC_USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
-                       "quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 "
-                       "Safari/537.36 Channel/pckk_other_ch")
+# Mirrors the public identity in the runtime config.
+QUARKFS_USER_AGENT = "QuarkFS"
 # Mirrors EngineLogOptions.arguments.
 LOG_OPTIONS = ["--log-level", "NOTICE", "--log-file-max-size", "10M", "--log-file-max-backups", "1"]
 USER, PASSWORD = "quarkfs", secrets.token_urlsafe(24)
@@ -48,17 +46,16 @@ def stop(process):
 
 with tempfile.TemporaryDirectory(prefix="QuarkFS-Engine-") as folder:
     root = pathlib.Path(folder)
-    # The engine must read the runtime config, including the user agent with
-    # its spaces, parentheses and semicolons, exactly as QuarkFS writes it.
+    # Verify config round-trip locally. No cloud request is made.
     obscured = subprocess.run([engine, "obscure", "-"], input="test-only-cookie\n", text=True,
                               capture_output=True, check=True, env=OFFLINE).stdout.strip()
     config = root / "rclone.conf"
-    config.write_text(f"[quark]\ntype = quark\ncookie = {obscured}\nuser_agent = {QUARK_PC_USER_AGENT}\n")
+    config.write_text(f"[quark]\ntype = quark\ncookie = {obscured}\nuser_agent = {QUARKFS_USER_AGENT}\n")
     dumped = json.loads(subprocess.run([engine, "config", "dump", "--config", str(config)], text=True,
                                        capture_output=True, check=True, env=OFFLINE).stdout)
     assert dumped["quark"]["type"] == "quark", "quark remote"
-    assert dumped["quark"]["user_agent"] == QUARK_PC_USER_AGENT, "user agent parsed verbatim"
-    print("PASS: real engine reads the runtime config and the Quark PC client user agent verbatim", flush=True)
+    assert dumped["quark"]["user_agent"] == QUARKFS_USER_AGENT, "user agent parsed verbatim"
+    print("PASS: real engine reads the runtime config and the QuarkFS application identity verbatim", flush=True)
 
     source = root / "Source"
     source.mkdir()
@@ -98,8 +95,8 @@ with tempfile.TemporaryDirectory(prefix="QuarkFS-Engine-") as folder:
             assert request(port, "PROPFIND", headers={"Depth": "1"})[0] == 401, "anonymous listing must be rejected"
             assert request(port, "GET", "/sample.bin")[0] == 401, "anonymous download must be rejected"
             assert request(port, "PROPFIND", headers=dict(WRONG_AUTH, Depth="1"))[0] == 401, "wrong password"
-            rebound = {"Host": f"rebind.attacker.example:{port}", "Depth": "1"}
-            assert request(port, "PROPFIND", headers=rebound)[0] == 401, "DNS-rebinding request must be rejected"
+            alternate_host = {"Host": f"test-client.invalid:{port}", "Depth": "1"}
+            assert request(port, "PROPFIND", headers=alternate_host)[0] == 401, "an alternate Host does not authenticate a local request"
             status, data = request(port, "GET", "/sample.bin", headers=dict(AUTH, Range="bytes=1024-4095"))
             assert status == 206 and data == content[1024:4096], "range read"
             assert request(port, "PUT", "/new.bin", b"test", headers=AUTH)[0] >= 400, "PUT must be rejected"

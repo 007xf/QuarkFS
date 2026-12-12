@@ -72,6 +72,15 @@ final class AppModel: ObservableObject {
     @Published private(set) var status: MountStatus = .notMounted
     @Published private(set) var preflight = PreflightState()
     @Published private(set) var cacheBytes: Int64 = 0
+    private lazy var cacheUsageRefresh: CacheUsageRefresh = {
+        let manager = SafeCacheManager(cacheRoot: paths.cacheDirectory, allowedParent: paths.supportDirectory)
+        return CacheUsageRefresh(scan: { completed in
+            Task.detached(priority: .utility) {
+                let bytes = manager.allocatedBytes()
+                await completed(bytes)
+            }
+        }, publish: { [weak self] bytes in self?.cacheBytes = bytes })
+    }()
     @Published private(set) var infuseBridgeRunning = false
     @Published private(set) var infuseBridgeActive = false
     @Published private(set) var hasActiveMount = false
@@ -674,10 +683,12 @@ final class AppModel: ObservableObject {
     private func saveCredential(_ cookie: String, message: String) async -> Bool {
         // A scan can complete while another operation, such as cache cleanup,
         // is still running. Wait for it rather than dropping a valid login.
-        let deadline = Date().addingTimeInterval(60)
-        while isBusy, Date() < deadline {
-            try? await Task.sleep(for: .milliseconds(100))
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(60))
+        while isBusy, !isShuttingDown, clock.now < deadline {
+            do { try await Task.sleep(for: .milliseconds(100)) } catch { return false }
         }
+        guard !Task.isCancelled, !isShuttingDown else { return false }
         guard canEditMountPath else {
             let reason = !mountStateKnown ? "无法读取系统挂载状态，请点“重新检查”"
                 : (hasActiveMount || mountOperationInProgress) ? "请先卸载 Quark"
@@ -688,9 +699,20 @@ final class AppModel: ObservableObject {
         }
         isBusy = true
         defer { isBusy = false }
+        let wasRunning = infuseBridgeRunning
+        // Dismissing the sheet cancels the QR task, but it must not cancel
+        // restoration of the old account or startup of a committed new one.
+        // Await the independently owned task while the operation gate is held.
+        func startCommittedBridge() async {
+            await Task { @MainActor in await self.startInfuseBridge() }.value
+        }
         do {
             guard await stopInfuseBridge() else {
                 status = .failed("登录信息尚未保存：无法停止本机连接，请重试")
+                return false
+            }
+            guard !Task.isCancelled, !isShuttingDown else {
+                if wasRunning && !isShuttingDown { await startCommittedBridge() }
                 return false
             }
             try credentialStore.save(cookie)
@@ -699,9 +721,10 @@ final class AppModel: ObservableObject {
             showingLogin = false
             RuntimeConfiguration.remove(at: paths.runtimeConfig)
             appendLog(message)
-            await startInfuseBridge()
+            await startCommittedBridge()
             return true
         } catch {
+            if wasRunning && !isShuttingDown { await startCommittedBridge() }
             status = .failed(error.localizedDescription)
             return false
         }
@@ -758,6 +781,7 @@ final class AppModel: ObservableObject {
             let logTail = EngineLogTail(url: paths.logFile)
             process.executableURL = engine
             process.arguments = [plan.command] + plan.arguments
+            process.environment = RuntimeConfiguration.engineEnvironment(inheriting: ProcessInfo.processInfo.environment)
             process.standardOutput = stdout
             process.standardError = stderr
 
@@ -799,7 +823,10 @@ final class AppModel: ObservableObject {
                         guard !data.isEmpty else { break }
                         diagnostics.append(data)
                         let line = String(decoding: data, as: UTF8.self)
-                        Task { @MainActor [weak self] in self?.appendEngineOutput(line) }
+                        Task { @MainActor [weak self] in
+                            guard let self, !self.isShuttingDown, self.engineProcess === process else { return }
+                            self.appendEngineOutput(line)
+                        }
                     }
                     try? handle.close()
                 }
@@ -911,7 +938,7 @@ final class AppModel: ObservableObject {
             try paths.prepare()
             defaults.removeObject(forKey: bridgeCacheCleanupKey)
             bridgeCacheCleanupIssue = nil
-            cacheBytes = 0
+            cacheUsageRefresh.cleared()
             appendLog("QuarkFS 磁盘缓存已清理")
         } catch {
             status = .failed(error.localizedDescription)
@@ -920,14 +947,7 @@ final class AppModel: ObservableObject {
     }
 
     func refreshCacheUsage() {
-        let manager = SafeCacheManager(
-            cacheRoot: paths.cacheDirectory,
-            allowedParent: paths.supportDirectory
-        )
-        Task.detached {
-            let bytes = manager.allocatedBytes()
-            await MainActor.run { self.cacheBytes = bytes }
-        }
+        cacheUsageRefresh.request()
     }
 
     func openMountFolder() {
@@ -960,7 +980,7 @@ final class AppModel: ObservableObject {
         }
 
         guard WebDAVHealth.isPortAvailable(settings.infusePort) else {
-            infuseBridgeDetail = "端口 \(settings.infusePort) 不可用或已被占用，请更换端口"
+            infuseBridgeDetail = "端口 \(settings.infusePort) 不可用或已被占用，请确认没有运行另一份 QuarkFS.app，或更换端口"
             appendLog(infuseBridgeDetail)
             return
         }
@@ -973,7 +993,7 @@ final class AppModel: ObservableObject {
             process.executableURL = engine
             let bridgeSettings = settings
             process.arguments = InfusePlanBuilder.make(settings: bridgeSettings, paths: paths)
-            process.environment = ProcessInfo.processInfo.environment
+            process.environment = RuntimeConfiguration.engineEnvironment(inheriting: ProcessInfo.processInfo.environment)
                 .merging(credentials.engineEnvironment) { _, required in required }
             let logTail = EngineLogTail(url: paths.webDAVLogFile)
 
@@ -991,8 +1011,23 @@ final class AppModel: ObservableObject {
             infuseBridgeProcess = process
             infuseBridgeActive = true
             infuseBridgeSettings = bridgeSettings
-            try? EngineProcessRecord(runningProcess: process.processIdentifier, cacheProfile: bridgeSettings.profile)?
-                .save(to: paths.webDAVEngineRecord)
+            let record: EngineProcessRecord
+            do {
+                guard let observed = EngineProcessRecord(runningProcess: process.processIdentifier,
+                                                         cacheProfile: bridgeSettings.profile,
+                                                         listenerPort: bridgeSettings.infusePort, version: runningVersion) else {
+                    throw CocoaError(.fileWriteUnknown)
+                }
+                try observed.save(to: paths.webDAVEngineRecord)
+                record = observed
+            } catch {
+                // A player must not send a credential when it cannot identify this
+                // listener. Keep the normal stop/cleanup path, not a half-ready bridge.
+                guard await stopInfuseBridge() else { return }
+                infuseBridgeDetail = "无法保存本机连接的进程记录；已停止连接，请检查运行目录能否写入"
+                appendLog(infuseBridgeDetail)
+                return
+            }
             if bridgeCacheCleanupIssue != nil {
                 let expiry = bridgeSettings.profile == .zeroResidual ? "，引擎仍按 60 秒最大闲置时间清理缓存" : ""
                 appendLog("本机连接缓存重试清理失败，已启动连接\(expiry)")
@@ -1007,31 +1042,54 @@ final class AppModel: ObservableObject {
             configuration.connectionProxyDictionary = [:]
             let session = URLSession(configuration: configuration)
             defer { session.invalidateAndCancel() }
-            for _ in 0..<10 {
-                guard infuseBridgeProcess === process, process.isRunning else { return }
-                let health = await WebDAVHealth.check(
-                    url: URL(string: "http://127.0.0.1:\(bridgeSettings.infusePort)/")!, session: session,
-                    authorization: credentials.authorization
-                )
-                // Allow bind failures to surface before accepting a response
-                // from an unrelated service using the configured port.
-                try? await Task.sleep(for: .milliseconds(200))
-                guard infuseBridgeProcess === process, process.isRunning else { return }
-                if health == .ready {
-                    infuseBridgeRunning = true
-                    infuseBridgeDetail = "已就绪 · 127.0.0.1:\(bridgeSettings.infusePort)"
-                    appendLog("Infuse 本机连接已通过目录读取检查")
-                    return
-                }
-                if case .failed(let detail) = health {
-                    guard await stopInfuseBridge() else { return }
-                    infuseBridgeDetail = detail
-                    appendLog(detail)
-                    return
-                }
+            // Connection refusals return immediately. Use a monotonic startup budget,
+            // not an attempt count that gives a cold engine only ~2 seconds to bind.
+            func ownsListener() async -> Bool {
+                // Large FD tables should not be walked on the UI thread.
+                let owns = await Task.detached {
+                    record.ownsLoopbackListener(port: bridgeSettings.infusePort)
+                }.value
+                return owns && infuseBridgeProcess === process && process.isRunning && !Task.isCancelled
             }
-            guard await stopInfuseBridge() else { return }
-            infuseBridgeDetail = "启动超时，请检查 \(bridgeSettings.infusePort) 端口和夸克登录状态后重试"
+            let clock = ContinuousClock()
+            let bindDeadline = clock.now.advanced(by: .seconds(10))
+            var healthDeadline: ContinuousClock.Instant?
+            while clock.now < (healthDeadline ?? bindDeadline), !Task.isCancelled {
+                guard infuseBridgeProcess === process, process.isRunning else { return }
+                // Do not send credentials until the exact recorded PID/start time owns
+                // this listening socket. A connect/port-available test cannot prove that.
+                if await ownsListener() {
+                    if healthDeadline == nil {
+                        // Preserve the previous allowance for a bound but slow upstream:
+                        // ten two-second HTTP attempts plus the retry intervals.
+                        healthDeadline = clock.now.advanced(by: .seconds(22))
+                    }
+                    let health = await WebDAVHealth.check(
+                        url: URL(string: "http://127.0.0.1:\(bridgeSettings.infusePort)/")!, session: session,
+                        authorization: credentials.authorization
+                    )
+                    guard infuseBridgeProcess === process, process.isRunning, !Task.isCancelled else { break }
+                    if await ownsListener() {
+                        if health == .ready {
+                            infuseBridgeRunning = true
+                            infuseBridgeDetail = "已就绪 · 127.0.0.1:\(bridgeSettings.infusePort)"
+                            appendLog("Infuse 本机连接已通过目录读取检查")
+                            return
+                        }
+                        if case .failed(let detail) = health {
+                            guard await stopInfuseBridge() else { return }
+                            infuseBridgeDetail = detail
+                            appendLog(detail)
+                            return
+                        }
+                    }
+                }
+                do { try await Task.sleep(for: .milliseconds(150)) } catch { break }
+            }
+            guard infuseBridgeProcess === process, process.isRunning, await stopInfuseBridge() else { return }
+            infuseBridgeDetail = Task.isCancelled ? "本机连接启动已取消"
+                : (healthDeadline == nil ? "无法确认本机引擎已监听 \(bridgeSettings.infusePort) 端口，已停止连接，请检查端口后重试"
+                   : "启动超时，请检查 \(bridgeSettings.infusePort) 端口和夸克登录状态后重试")
             appendLog(infuseBridgeDetail)
         } catch {
             infuseBridgeRunning = false
@@ -1069,7 +1127,7 @@ final class AppModel: ObservableObject {
                 await clearStoppedBridgeCache()
             }
             guard infuseBridgeProcess === process else { return false }
-            try? FileManager.default.removeItem(at: paths.webDAVEngineRecord)
+            EngineProcessRecord.remove(at: paths.webDAVEngineRecord)
             infuseBridgeProcess = nil
             infuseBridgeSettings = nil
             infuseBridgeActive = false
@@ -1106,7 +1164,7 @@ final class AppModel: ObservableObject {
         if defaults.bool(forKey: bridgeCacheCleanupKey) {
             await clearStoppedBridgeCache()
         }
-        try? FileManager.default.removeItem(at: paths.webDAVEngineRecord)
+        EngineProcessRecord.remove(at: paths.webDAVEngineRecord)
         return true
     }
 
@@ -1181,24 +1239,29 @@ final class AppModel: ObservableObject {
             status = .failed("无法确认系统挂载状态，退出已取消；请重新检查")
             return false
         }
-        var unmounted = presence != .quark
-        let unmountTool = system.unmount
-
-        if presence == .quark,
-           let result = await Task.detached(operation: {
-               try? ProcessRunner.run(
-                   executable: unmountTool,
-                   arguments: [mountPath], timeout: 8
-               )
-           }).value {
-            unmounted = result.status == 0 && mountPresence(at: mountPath) == .none
-            if !unmounted {
-                status = .failed("磁盘正在使用，退出已取消；请关闭播放器后重试")
-                appendLog("退出时卸载失败，已保留文件系统引擎")
+        if presence == .quark {
+            let unmountTool = system.unmount
+            let result = await Task.detached {
+                try? ProcessRunner.run(executable: unmountTool, arguments: [mountPath], timeout: 8)
+            }.value
+            // The disk may have already been released by Finder or the engine.
+            // Only the mount table decides whether proceeding is safe, not an exit code.
+            let remaining = mountPresence(at: mountPath)
+            guard remaining == .none else {
+                mountStateKnown = remaining != .unknown
+                if remaining != .unknown { hasActiveMount = remaining == .quark }
+                let detail: String
+                switch remaining {
+                case .unknown: detail = "无法确认卸载结果，退出已取消；请重新检查"
+                case .conflict: detail = "卸载期间目标位置被其他磁盘占用，退出已取消；请重新检查"
+                default: detail = result == nil ? "无法执行卸载命令，退出已取消；请重新检查后安全卸载"
+                    : "磁盘未能卸载，退出已取消；请关闭播放器后重试"
+                }
+                status = .failed(detail)
+                appendLog(detail)
+                return false
             }
         }
-
-        guard unmounted else { return false }
 
         if let process = engineProcess, process.isRunning {
             intentionallyStoppedEngine = process
@@ -1218,9 +1281,7 @@ final class AppModel: ObservableObject {
             return false
         }
         guard await stopInfuseBridge() else { return false }
-        if unmounted {
-            RuntimeConfiguration.remove(at: paths.runtimeConfig)
-        }
+        RuntimeConfiguration.remove(at: paths.runtimeConfig)
         // Keep the existing quit policy for the app's whole cache, separate
         // from the zero-residual WebDAV cleanup when its engine stops.
         if settings.profile == .zeroResidual || settings.autoCleanup {
@@ -1412,28 +1473,40 @@ final class AppModel: ObservableObject {
 
     /// Engines write read failures only to their log files. Follow the log
     /// while the engine is current and report each distinct issue once.
-    private func monitorEngineLog(
+    func monitorEngineLog(
         _ tail: EngineLogTail,
         source: String,
+        interval: Duration = .seconds(1),
+        read: @escaping @Sendable (EngineLogTail) async -> [EngineIssue] = { tail in
+            await Task.detached(priority: .utility) { tail.readNewLines().compactMap(EngineIssue.classify) }.value
+        },
         isCurrent: @escaping @MainActor () -> Bool
     ) -> Task<Void, Never> {
         Task { @MainActor [weak self] in
             var reported: Set<EngineIssue> = []
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                do { try await Task.sleep(for: interval) } catch { return }
                 guard let self, isCurrent() else { return }
-                let lines = await Task.detached { tail.readNewLines() }.value
+                // A quit can be declined. Keep monitoring the surviving engine.
+                if self.isShuttingDown { continue }
+                let issues = await read(tail)
+                // A replacement, stop, or quit can run on MainActor while the file is read.
+                // The detached I/O can finish after its owning task has been cancelled.
+                guard !Task.isCancelled, isCurrent() else { return }
+                if self.isShuttingDown { continue }
                 // The cap bounds per-file reports; an expired login is reported once
                 // however many other issues came first.
-                for issue in lines.compactMap(EngineIssue.classify) where reported.count < 20 || issue == .loginExpired {
+                for issue in issues where reported.count < 20 || issue == .loginExpired {
                     guard reported.insert(issue).inserted else { continue }
                     // "Too many errors" follows the actual cause; keep showing the cause.
-                    let knownCause = reported.contains {
-                        if case .repeatedReadFailures = $0 { return false }
-                        return true
-                    }
-                    if case .repeatedReadFailures = issue, knownCause {} else {
-                        self.readIssue = issue.message
+                    if !reported.contains(.loginExpired) || issue == .loginExpired {
+                        if case .repeatedReadFailures(let file) = issue,
+                           reported.contains(.downloadSizeLimit(file: file)) ||
+                           reported.contains(.incompleteRead(file: file)) {
+                            // Only a known cause for the same file takes precedence.
+                        } else {
+                            self.readIssue = issue.message
+                        }
                     }
                     self.appendLog("\(source)：\(issue.message)")
                     if issue == .loginExpired, source == "Infuse 连接", self.infuseBridgeRunning {
@@ -1444,18 +1517,33 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func appendEngineOutput(_ text: String) {
-        for rawLine in text.split(whereSeparator: \.isNewline) {
-            appendLog(String(rawLine))
-        }
+    private static let activityLogLimit = 120
+    // DateFormatter is confined to MainActor; follow the user's locale and time zone.
+    private static let activityLogClock: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = .autoupdatingCurrent
+        formatter.timeZone = .autoupdatingCurrent
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter
+    }()
+
+    func appendEngineOutput(_ text: String) {
+        let lines = text.split(whereSeparator: \.isNewline).suffix(Self.activityLogLimit)
+        guard !lines.isEmpty else { return }
+        // A pipe read is one arrival. Publish once and never timestamp lines already
+        // outside the visible window. Keep each line's text and original order.
+        let prefix = Self.activityLogClock.string(from: Date()) + "  "
+        var visible = Array(logs.suffix(Self.activityLogLimit - lines.count))
+        visible.append(contentsOf: lines.map { prefix + $0 })
+        logs = visible
     }
 
     private func appendLog(_ line: String) {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm:ss"
-        logs.append("\(formatter.string(from: Date()))  \(line)")
-        if logs.count > 120 {
-            logs.removeFirst(logs.count - 120)
+        let entry = Self.activityLogClock.string(from: Date()) + "  " + line
+        if logs.count < Self.activityLogLimit {
+            logs.append(entry)
+        } else {
+            logs = Array(logs.suffix(Self.activityLogLimit - 1)) + [entry]
         }
     }
 }

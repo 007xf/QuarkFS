@@ -60,6 +60,7 @@ make_engine() {
 #!/bin/zsh
 case "\$*" in
   "help backends") print quark ;;
+  "config providers --config /dev/null") print -r -- '[{"Prefix":"quark","Options":[{"Name":"user_agent","Default":"QuarkFS"}]}]' ;;
   "cmount --help") [[ "$with_cmount" == 1 ]] || { print -u2 'unknown command "cmount"'; exit 1 } ;;
   "nfsmount --help"|version) print engine ;;
   *) exit 1 ;;
@@ -89,7 +90,7 @@ check_release_requires_mount_engine() {
   for with_cmount in 0 1; do
     project="$WORK_DIR/release-$with_cmount"
     mkdir -p "$project/Scripts"
-    cp "$PROJECT_DIR/Scripts/03 生成发布包.command" "$project/Scripts/"
+    cp "$PROJECT_DIR/Scripts/03 生成发布包.command" "$PROJECT_DIR/Scripts/engine-profile.py" "$project/Scripts/"
     make_engine "$project/engine" "$with_cmount"
     print '#!/bin/zsh\nexit 0' > "$project/Scripts/01 构建引擎.command"
     cat > "$project/Scripts/02 打包应用.command" <<PACKAGE
@@ -111,7 +112,14 @@ PACKAGE
         fail "the release script shipped an engine without cmount (exit $rc, archive present: $([[ -e "$release" ]] && print yes || print no))"
       fi
     elif [[ "$rc" == 0 && -e "$release" ]]; then
-      pass "the release script packages an engine with cmount"
+      if python3 - "$release" <<'SIDECARS'
+import sys, zipfile
+from pathlib import PurePosixPath
+with zipfile.ZipFile(sys.argv[1]) as z:
+    assert all(p != "__MACOSX" and not p.startswith("._") for n in z.namelist() for p in PurePosixPath(n).parts)
+SIDECARS
+      then pass "the release script packages an engine with cmount without AppleDouble sidecars"
+      else fail "the release script included host metadata"; fi
     else
       fail "the release script rejected an engine with cmount: $(tail -1 "$project/release.log")"
     fi
@@ -129,6 +137,77 @@ load_installer_functions() {
 
 # 1.0.x shipped as a Universal app. The installed app being replaced may
 # contain x86_64; only the new app must be arm64-only. Failures must say why.
+# Run the *complete* installer against disposable signed test apps. Repoint all
+# target paths and the process-list source in a private script copy; the real
+# /Applications, real process list, and LaunchServices are never contacted.
+check_installer_process_state() {
+  build_binaries
+  local project="$WORK_DIR/installer-state" cases mode expected got
+  mkdir -p "$project/Scripts" "$project/Applications"
+  mkdir -p "$project/01 升级备份"; print keep > "$project/01 升级备份/unrelated.partial"
+  make_app "$project/new/QuarkFS.app" "$BINARY_DIR/arm64"
+  make_app "$project/Applications/QuarkFS.app" "$BINARY_DIR/arm64"
+  print new > "$project/new/QuarkFS.app/Contents/new.marker"
+  codesign --force --deep --sign - "$project/new/QuarkFS.app" >/dev/null 2>&1
+  python3 - "$PROJECT_DIR/Scripts/05 安全安装升级.command" "$project/Scripts/isolated.zsh" "$project/Applications" <<'INSTALL_FIXTURE'
+from pathlib import Path
+import sys
+src,dst,apps=map(Path,sys.argv[1:])
+s=src.read_text()
+a='snapshot_process_commands() { /bin/ps -axo comm=; }'
+assert s.count(a)==1 and s.count('/Applications')>=3
+s=s.replace('/Applications',str(apps)).replace('  "$LSREGISTER" -f', '  /usr/bin/true -f')
+mock="""snapshot_process_commands() {
+  local n=1
+  [[ ! -f "$PROJECT_DIR/probe-count" ]] || n=$(( $(cat "$PROJECT_DIR/probe-count") + 1 ))
+  print -r -- "$n" > "$PROJECT_DIR/probe-count"
+  local mode="$(cat "$PROJECT_DIR/probe-mode")"
+  case "$mode:$n" in
+    error:1|late-error:2) print -r -- "/bin/fixture"; return 1 ;;
+    empty:1|late-empty:2) print -r -- "   "; return 0 ;;
+    app:1) print -r -- "  /Applications/QuarkFS.app/Contents/MacOS/QuarkFS  "; return 0 ;;
+    engine:1) print -r -- " /Applications/QuarkFS.app/Contents/Resources/Engine/rclone "; return 0 ;;
+    *) print -r -- "/bin/fixture"; return 0 ;;
+  esac
+}"""
+backup='  ditto -c -k --sequesterRsrc --keepParent "$TARGET_APP" "$BACKUP_PARTIAL"'
+assert s.count(backup)==1
+stop='  if [[ "$(cat "$PROJECT_DIR/probe-mode")" == backup-error ]]; then print partial > "$BACKUP_PARTIAL"; exit 1; fi'
+dst.write_text(s.replace(a,mock).replace(backup,stop+'\n'+backup));dst.chmod(0o700)
+INSTALL_FIXTURE
+  for mode in error empty app engine late-error late-empty backup-error clear; do
+    print -r -- "$mode" > "$project/probe-mode"
+    /bin/rm -f "$project/probe-count"
+    if "$project/Scripts/isolated.zsh" "$project/new/QuarkFS.app" > "$project/state-$mode.log" 2>&1; then got=0; else got=1; fi
+    if [[ "$mode" == clear ]]; then
+      [[ "$got" == 0 && "$(cat "$project/probe-count")" == 2 && -f "$project/Applications/QuarkFS.app/Contents/new.marker" ]] \
+        && pass "isolated installer swaps only after both status checks succeed" || fail "positive acquisition or swap failed"
+    else
+      expected=1; [[ "$mode" == late-* ]] && expected=2
+      [[ "$got" == 1 && "$(cat "$project/probe-count")" == "$expected" && -d "$project/Applications/QuarkFS.app" &&
+        ! -e "$project/Applications/QuarkFS.app/Contents/new.marker" ]] \
+        && pass "isolated installer preserves the original on $mode (probe $expected)" || fail "installer failed to preserve target on $mode"
+    fi
+  done
+  load_installer_functions
+  local no_tmp_message
+  if no_tmp_message="$( (
+    export TMPDIR="$project/dir-that-does-not-exist"
+    snapshot_process_commands() { print -r -- "/Applications/QuarkFS.app/Contents/MacOS/QuarkFS"; }
+    require_stopped
+  ) 2>&1)"; then
+    fail "unwritable temp should not hide an active app"
+  elif [[ "$no_tmp_message" == *"请先停止播放"* ]]; then
+    pass "active process is still recognized with no usable temporary directory"
+  else
+    fail "no-temp guard failed before identifying the running app"
+  fi
+  local -a leftovers
+  leftovers=("$project/01 升级备份"/.QuarkFS-backup.*(N))
+  [[ ${#leftovers} == 0 && "$(cat "$project/01 升级备份/unrelated.partial")" == keep ]] \
+    && pass "failed backup cleans only its own partial, preserving earlier backups" || fail "wrong backup cleanup"
+}
+
 check_installer_verification() {
   build_binaries
   load_installer_functions
@@ -232,6 +311,7 @@ run_check() {
   case "$1" in
     stale-objects) check_stale_core_objects ;;
     release-gate) check_release_requires_mount_engine ;;
+    installer-state) check_installer_process_state ;;
     installer-verification) check_installer_verification ;;
     installer-interrupts) check_installer_interrupt_recovery ;;
     gatekeeper-docs) check_gatekeeper_documentation ;;
@@ -240,7 +320,7 @@ run_check() {
 }
 
 CHECKS=("$@")
-(( ${#CHECKS} )) || CHECKS=(stale-objects release-gate installer-verification installer-interrupts gatekeeper-docs)
+(( ${#CHECKS} )) || CHECKS=(stale-objects release-gate installer-state installer-verification installer-interrupts gatekeeper-docs)
 for name in "${CHECKS[@]}"; do
   run_check "$name"
 done

@@ -1,0 +1,48 @@
+# QuarkFS engine build profile
+
+QuarkFS is a native macOS client. The QR session and file engine use the QuarkFS application identity. Native requests do not claim a browser page as their origin. Account permissions and file-size restrictions are decided by the service; a refusal is reported to the user, not treated as a request to try a different identity.
+
+## Reproduce and verify
+
+1. Use the macOS 14+ Apple Silicon build instructions in the README. Finder release builds require macFUSE. The pinned upstream go.mod requires Go 1.25.0 or newer. In addition to Swift/Go, the build profile uses the Python 3 standard library. The upstream source archive is pinned by both commit and SHA-256 in the engine build script.
+2. Run the engine build script in Scripts (01). Inside a temporary checkout, it verifies the original provider source, applies the reviewed native-client profile, verifies the resulting SHA-256, applies the bounded reader, runs local transfer tests, and builds. No account, access token, or live service is needed.
+3. Run `python3 Tests/QuarkFSCoreTests/EngineProfileChecks.py` for offline regressions. Use `python3 Scripts/engine-profile.py verify .build/engine/rclone` to verify the resulting binary's built-in provider declaration without loading a user configuration.
+4. Scripts 02 and 03 check the actual bundled engine before packaging. The release path verifies arm64, the expected provider, and Finder mount support. The upstream copyright and MIT license text accompany the bundle. A standard build is ad hoc signed, not Apple notarized; compare the separately published release checksum.
+5. Delete the isolated build products to roll back a candidate build. No production account, mount settings, or installed app is modified by building. Installing is a separate operation.
+
+Reviewed source paths and SHA-256:
+
+| Source | SHA-256 |
+| --- | --- |
+| Pinned upstream provider file | 9e3cebfac5e93d253c5e99f87cd6c219c5b8e68b3b5365ea8577b97248a274f8 |
+| Prepared provider file | 7ae9f34dd4730d32fda126fb1328250078468dc6c7b5bc4cc21492285884df43 |
+
+These hashes establish reproducibility of the provider source preparation, not a promise that Go, Xcode and codesign produce byte-identical binaries across toolchains.
+
+## Media read verification (build 9)
+
+The second source preparation step, Scripts/engine-integrity.py, verifies the profile
+above plus the pinned VFS source files, applies the reviewed edits and checks seven
+output hashes (including all three Engine/*.go files). It stops on any mismatch. To
+build using the same archive offline, set QUARKFS_ENGINE_ARCHIVE to its local path
+and GOPROXY=off when the pinned modules are already cached. Script 01 runs the
+selected Go tests inside the disposable source tree; they use loopback only.
+
+For a standalone regression, unpack the archive, run the profile prepare step on
+backend/quark/quark.go followed by the integrity step on the extracted root.
+Inside that root run:
+
+~~~sh
+go test -mod=readonly -race ./backend/quark -run '^(TestQuarkFS.*|TestDownloadURLSyncAndRange)$' -count=1 -timeout=120s
+~~~
+
+One provider content Open may make one initial GET plus two additional calls for
+interrupted transfers or an empty 502/503/504 without a retry directive or challenge.
+Further bytes after a short read require a strong ETag, If-Match, the same effective
+URL and exact Content-Range. A missing validator does not prevent an uninterrupted
+ordinary read. Explicit refusal, rate limiting, changed content or an unverified
+response stop the read. The API request for the initial download URL, HTTP transport
+redirects and independent seeks are distinct from this per-segment budget. This
+also checks version continuity across natural chunks. A terminal failure invalidates
+only that clean read-only file's cached ranges. This does not guarantee freshness of a
+fully cached file with unchanged metadata, or govern other backends and player retries. See [ADR 0002](decisions/0002-bound-provider-media-reads.md).

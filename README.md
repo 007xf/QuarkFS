@@ -21,6 +21,23 @@ The second path exists because Infuse does not accept a macFUSE folder as a medi
 
 > **Security notice:** versions 1.0.0 to 1.1.2 served the local WebDAV without authentication. Upgrade to 1.1.3 or later. See [GHSA-vv59-62m4-xmr6](https://github.com/007xf/QuarkFS/security/advisories/GHSA-vv59-62m4-xmr6).
 
+## What's new in 1.3.0 (build 9)
+
+- Recover from interrupted transfers of authorized files with at most two additional content requests per segment. After any bytes have been read, resume only with a matching effective URL, strong ETag and verified remaining range. Otherwise stop and report an incomplete read. Access denials, expired sessions and rate limits are not retried. Detect version changes between consecutive segments and discard an unverified read-only cache entry before reusing it.
+- Closing the QR sheet after saving no longer interrupts the new connection. Cancelling before save keeps the old account. Avoid mistaking movie filenames for sign-in or size-limit errors.
+- The installer leaves the original application in place if it cannot confirm that QuarkFS has stopped. The release ZIP contains the application only, without build-machine metadata sidecars.
+- Engine diagnostics that finish after stopping or switching engines are discarded. Bursts of activity lines update the last 120 entries in one operation. Commands that return more than 4 MiB of text on either output stream fail explicitly rather than returning partial state; this is not a media or cache limit.
+- Cloud login and file requests use the QuarkFS application identity. Existing account credentials, cache preferences, mount path and WebDAV port are preserved. See [Large files](#large-files) for the compatibility change.
+- Readiness requires a valid, complete DAV listing with the requested root collection. Rate limiting and temporary service errors are reported separately from sign-in failures.
+- For local players, the private process record may advertise `maxConcurrentStreams: 1`, a conservative hint rather than a throughput guarantee or proof of who owns the listener. Treat an absent hint the same way; still verify the process, port and authentication.
+
+## What's new in 1.2.2
+
+- Local players can keep using the same WebDAV credentials during simultaneous first reads or repair. A transient file error no longer silently rotates the password. Both credentials and the engine record are published privately and atomically.
+- The engine record now includes optional app-version and listener-port hints. Players must still verify the process and listener. If QuarkFS cannot publish the record, it stops the new bridge and explains why instead of showing it as ready.
+- Startup still checks a directory listing, but requests only the resource type. A readable child no longer hides a denied, missing, or non-directory root. Engine-log rotation no longer loses the first line of the replacement log or combines it with an earlier partial line.
+- The transfer engine, cache policy, and upstream limits are unchanged. A smaller startup metadata response is **not** evidence of faster video playback.
+
 ## What's new in 1.2.1
 
 - WebDAV now uses smaller upstream read chunks and a smaller memory buffer. The Balanced and High performance mounts also use a smaller memory buffer and move read-ahead to disk. These changes aim to reduce the amount of intervening data a player has to wait for when seeking. Measured once on one account (High performance policy, local WebDAV): a forward seek of about 96 MiB inside an open file returned no data within 75 seconds on 1.2.0 and its first byte after 1.2 to 1.7 seconds on 1.2.1; the time to open a file, or to seek to a part that was never read, did not change, and the drive's own speed limits are not affected. Other policies and other players have not been measured.
@@ -28,7 +45,7 @@ The second path exists because Infuse does not accept a macFUSE folder as a medi
 
 ## What's new in 1.2.0
 
-- **Large files are readable again.** The engine identifies itself to Quark as the Quark desktop client (`user_agent` in the runtime configuration). This uses your own login and reads only your own files; it does not involve or unlock any paid membership features. Quark may change or restrict this at any time (see [Large files](#large-files)).
+- Earlier releases handled large files differently. See the [current limits](#large-files) before upgrading.
 - **Check for updates.** QuarkFS can check GitHub's public release metadata for this repository automatically (at most once every 24 hours, enabled by default and toggleable in the "Version & updates" card) or on demand from the window, menu bar or app menu. It only reports newer versions and opens the official release page; it never downloads or installs updates automatically.
 
   <picture>
@@ -79,7 +96,7 @@ Requirements:
 
 - macOS 14 or later;
 - Xcode Command Line Tools (for the Swift 6 toolchain);
-- Go 1.22 or later (only to build the bundled engine);
+- Go 1.25 or later (only to build the bundled engine);
 - macFUSE (only for the Finder mount; the WebDAV path builds and runs without it).
 
 Double-click these in Finder, in order, or run them in a terminal:
@@ -113,9 +130,9 @@ If Infuse shows no folders, check that "Infuse local connection" in QuarkFS says
 
 ### Large files
 
-To read large files, the engine identifies itself to Quark as the Quark desktop client (`user_agent` in the runtime configuration). This uses your own login and reads only your own files; this does not involve or unlock any paid membership features. Quark may change or restrict this at any time, and if you do not want this behaviour you should not use QuarkFS for large files.
+QuarkFS identifies itself as an independent application. File access depends on the permissions and size limits that Quark applies to your account and this application. Some files that opened in earlier versions may no longer be available through QuarkFS.
 
-If Quark still refuses a large file (code 23018, "download file size limit"), QuarkFS shows this with the file name in the connection area, the menu bar and the activity log instead of failing silently. If the login has expired, log out under "Components & account" and scan the QR code again.
+If Quark refuses a file (code 23018), the connection area, menu bar and activity log show its name and the reason. Check the official Quark app for supported ways to open it. If the error says your login has expired, sign out under “Components & account” and scan the QR code again.
 
 ### Mount failures
 
@@ -195,7 +212,7 @@ Changes are listed in the [changelog](05%20更新记录.md) (Chinese).
 
 ## Known limitations
 
-- Quark may refuse a large file with code 23018 or restrict desktop-client access at any time; when that happens, QuarkFS reports the refusal with the file name (see [Large files](#large-files)).
+- Quark may deny access to a large file. QuarkFS reports that decision instead of changing its identity. See [Large files](#large-files).
 - The Quark Drive backend depends on Quark's web interface and a full browser Cookie. Changes to the interface, to risk control or to account policy can force a new login or make the drive unavailable for a while.
 - The upstream Quark backend is still a draft PR, which is why the version is pinned. Re-read the upstream license and changes before updating it.
 - Approval of the macFUSE system extension is controlled by macOS. QuarkFS cannot approve it for you, and it is not a substitute for Apple Developer ID signing and notarization.

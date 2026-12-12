@@ -26,6 +26,12 @@ jobs:
           zsh -n "Scripts/06 检查单实例.command"
           zsh -n "Tests/QuarkFSCoreTests/ScriptChecks.zsh"
 
+      - name: Check version, compatibility and bilingual release notes
+        run: python3 Tests/QuarkFSCoreTests/ReleaseContractChecks.py
+
+      - name: Test pinned engine profile (offline)
+        run: python3 Tests/QuarkFSCoreTests/EngineProfileChecks.py
+
       - name: Run core smoke test
         timeout-minutes: 15
         run: swift run --disable-sandbox --build-system native --scratch-path .build/ci-smoke QuarkFSSmokeTests

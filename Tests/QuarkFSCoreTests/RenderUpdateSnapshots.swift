@@ -417,7 +417,7 @@ struct RenderUpdateSnapshots {
             defer { defaults.removePersistentDomain(forName: suite) }
 
             let notes = [
-                "- 恢复大文件读取（运行期配置使用夸克桌面客户端身份）",
+                "- 改进读取错误提示，服务拒绝时说明原因",
                 "- 新增版本更新检查：默认每 24 小时检查一次，仅提示并打开官方发行页面",
                 "- 更换菜单栏单色模板图标，以形状区分未挂载、挂载中、已挂载和需要处理状态"
             ].joined(separator: "\n")

@@ -6,6 +6,7 @@ SOURCE_APP="${1:-$PROJECT_DIR/.build/QuarkFS.app}"
 TARGET_APP="/Applications/QuarkFS.app"
 BACKUP_DIR="$PROJECT_DIR/01 升级备份"
 INSTALL_STAGE=""
+BACKUP_PARTIAL=""
 STAGED=0
 INSTALL_VERIFIED=0
 
@@ -29,20 +30,39 @@ verify_app() {
   codesign --verify --deep --strict "$candidate" || { print -u2 "应用签名校验失败：$candidate"; return 1; }
 }
 
+# Fixed production source; isolated script tests replace only this function.
+snapshot_process_commands() { /bin/ps -axo comm=; }
+
 require_stopped() {
-  local executable
-  while IFS= read -r executable; do
+  local executable listing
+  # A process substitution does not propagate ps failures to its consuming
+  # while loop. A partial or empty enumeration is not proof that playback stopped.
+  if ! listing="$(snapshot_process_commands)" || [[ "$listing" != *[![:space:]]* ]]; then
+    print -u2 "无法核实 QuarkFS 的运行状态，已停止升级；原应用未被替换。"
+    return 1
+  fi
+  # zsh's newline split stays in memory; a read-only TMPDIR must not turn
+  # a valid snapshot of a running app into an unread loop.
+  for executable in "${(@f)listing}"; do
+    executable="${executable#"${executable%%[![:space:]]*}"}"
+    executable="${executable%"${executable##*[![:space:]]}"}"
     if [[ "${executable:t}" == "QuarkFS" || "$executable" == */QuarkFS*.app/Contents/Resources/Engine/rclone ]]; then
       print -u2 "请先停止播放，在 QuarkFS 中卸载磁盘并退出应用，然后重新运行本安装脚本。如果应用已退出但引擎仍在运行，请重新打开 QuarkFS 再正常退出。"
       return 1
     fi
-  done < <(/bin/ps -axo comm=)
+  done
+  return 0
 }
 
 # Decides from the filesystem, not from flags set after each move: a signal
 # can arrive after a move has completed but before a flag could record it.
 cleanup() {
   local exit_code="$1"
+  # Track only the file uniquely allocated by this invocation. Never touch
+  # an older backup or even an unrelated file ending in .partial.
+  if [[ -n "${BACKUP_PARTIAL:-}" ]]; then
+    /bin/rm -f -- "$BACKUP_PARTIAL" || print -u2 "无法清理本次未完成的临时备份。"
+  fi
   local previous_app="$INSTALL_STAGE/previous/QuarkFS.app"
   if [[ "$INSTALL_VERIFIED" == 0 && -n "$INSTALL_STAGE" ]]; then
     # Once staged, the new app only leaves the stage by moving into place.
@@ -89,13 +109,15 @@ if [[ -e "$TARGET_APP" ]]; then
   [[ "$VERSION" =~ '^[0-9]+(\.[0-9]+){1,3}$' ]] || { print -u2 "旧版版本号不符合预期。"; exit 1; }
   mkdir -p "$BACKUP_DIR"
   ARCHIVE="$BACKUP_DIR/01 QuarkFS $VERSION $(date +%Y%m%d-%H%M%S)-$$.zip"
-  ditto -c -k --sequesterRsrc --keepParent "$TARGET_APP" "$ARCHIVE.partial"
-  unzip -tq "$ARCHIVE.partial" >/dev/null
+  BACKUP_PARTIAL="$(mktemp "$BACKUP_DIR/.QuarkFS-backup.XXXXXXXX")"
+  ditto -c -k --sequesterRsrc --keepParent "$TARGET_APP" "$BACKUP_PARTIAL"
+  unzip -tq "$BACKUP_PARTIAL" >/dev/null
   mkdir -p "$INSTALL_STAGE/restore-check"
-  ditto -x -k "$ARCHIVE.partial" "$INSTALL_STAGE/restore-check"
+  ditto -x -k "$BACKUP_PARTIAL" "$INSTALL_STAGE/restore-check"
   verify_app "$INSTALL_STAGE/restore-check/QuarkFS.app" existing
   diff -qr "$TARGET_APP" "$INSTALL_STAGE/restore-check/QuarkFS.app" >/dev/null
-  /bin/mv "$ARCHIVE.partial" "$ARCHIVE"
+  /bin/mv "$BACKUP_PARTIAL" "$ARCHIVE"
+  BACKUP_PARTIAL=""
   (cd "$BACKUP_DIR" && shasum -a 256 "${ARCHIVE:t}" > "${ARCHIVE:t}.sha256")
   print "已验证可恢复的旧版 ZIP：$ARCHIVE"
 fi

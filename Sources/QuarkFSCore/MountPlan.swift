@@ -25,7 +25,7 @@ private func vfsCacheLimitArguments(settings: AppSettings, limit: String, fixedM
     [
         "--vfs-cache-max-size", limit,
         "--vfs-cache-poll-interval", "15s",
-        "--vfs-cache-max-age", fixedMaxAge ?? (settings.autoCleanup ? "\(max(15, settings.cleanupDelaySeconds))s" : "24h")
+        "--vfs-cache-max-age", fixedMaxAge ?? (settings.autoCleanup ? "\(settings.cleanupDelaySeconds)s" : "24h")
     ]
 }
 

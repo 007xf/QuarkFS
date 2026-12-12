@@ -13,7 +13,7 @@ cleanup() {
 trap cleanup EXIT
 
 if ! command -v go >/dev/null 2>&1; then
-  print "缺少 Go。请先安装 Go 1.22 或更高版本。"
+  print "缺少 Go。请先安装 Go 1.25 或更高版本。"
   exit 1
 fi
 
@@ -37,9 +37,14 @@ mkdir -p "$ENGINE_DIR"
 
 
 ARCHIVE="$TEMP_SOURCE/rclone.tar.gz"
-curl -L --fail --retry 3 --connect-timeout 20 \
-  -o "$ARCHIVE" \
-  "https://codeload.github.com/zly2006/rclone/tar.gz/$PINNED_COMMIT"
+if [[ -n "${QUARKFS_ENGINE_ARCHIVE:-}" ]]; then
+  # Offline builds must satisfy the same pinned digest as a network build.
+  cp -- "$QUARKFS_ENGINE_ARCHIVE" "$ARCHIVE"
+else
+  curl -L --fail --retry 3 --connect-timeout 20 \
+    -o "$ARCHIVE" \
+    "https://codeload.github.com/zly2006/rclone/tar.gz/$PINNED_COMMIT"
+fi
 ACTUAL_SHA256="$(shasum -a 256 "$ARCHIVE" | awk '{print $1}')"
 if [[ "$ACTUAL_SHA256" != "$ARCHIVE_SHA256" ]]; then
   print "引擎源码归档校验失败。"
@@ -47,6 +52,12 @@ if [[ "$ACTUAL_SHA256" != "$ARCHIVE_SHA256" ]]; then
 fi
 tar -xzf "$ARCHIVE" -C "$TEMP_SOURCE"
 SOURCE_DIR="$TEMP_SOURCE/rclone-$PINNED_COMMIT"
+python3 "$PROJECT_DIR/Scripts/engine-profile.py" prepare "$SOURCE_DIR/backend/quark/quark.go"
+python3 "$PROJECT_DIR/Scripts/engine-integrity.py" "$SOURCE_DIR"
+(
+  cd "$SOURCE_DIR"
+  go test -mod=readonly ./backend/quark -run '^(TestQuarkFS.*|TestDownloadURLSyncAndRange)$' -count=1 -timeout=120s
+)
 
 build_one() {
   local arch="$1"
@@ -74,6 +85,7 @@ build_one() {
   fi
 
   chmod 755 "$output"
+  python3 "$PROJECT_DIR/Scripts/engine-profile.py" verify "$output"
   backend_list="$("$output" help backends)"
   if [[ "$backend_list" != *quark* ]]; then
     print "构建结果缺少 Quark Drive 后端（$arch）。"

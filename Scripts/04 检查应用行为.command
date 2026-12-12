@@ -22,4 +22,4 @@ swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
   Tests/QuarkFSCoreTests/AppBehaviorChecks.swift \
   "${CORE_OBJECTS[@]}" \
   -o "$BIN_DIR/QuarkFSBehaviorTests"
-QUARKFS_ENGINE_PATH="$PROJECT_DIR/Tests/QuarkFSCoreTests/EngineFixture.py" "$BIN_DIR/QuarkFSBehaviorTests"
+QUARKFS_ENGINE_PATH="$PROJECT_DIR/Tests/QuarkFSCoreTests/EngineFixture.py" "$BIN_DIR/QuarkFSBehaviorTests" "$@"

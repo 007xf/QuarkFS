@@ -58,9 +58,13 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var mountPath: String
     public var profile: CacheProfile
     public var autoCleanup: Bool
-    public var cleanupDelaySeconds: Int
+    public var cleanupDelaySeconds: Int {
+        didSet { cleanupDelaySeconds = Self.normalizedDelay(cleanupDelaySeconds) }
+    }
     public var openFinderAfterMount: Bool
-    public var infusePort: Int
+    public var infusePort: Int {
+        didSet { infusePort = Self.normalizedPort(infusePort) }
+    }
     public var automaticUpdateCheck: Bool
 
     public init(
@@ -76,11 +80,14 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.mountPath = mountPath
         self.profile = profile
         self.autoCleanup = autoCleanup
-        self.cleanupDelaySeconds = cleanupDelaySeconds
+        self.cleanupDelaySeconds = Self.normalizedDelay(cleanupDelaySeconds)
         self.openFinderAfterMount = openFinderAfterMount
-        self.infusePort = (1024...65535).contains(infusePort) ? infusePort : 8686
+        self.infusePort = Self.normalizedPort(infusePort)
         self.automaticUpdateCheck = automaticUpdateCheck
     }
+
+    private static func normalizedDelay(_ value: Int) -> Int { min(600, max(15, value)) }
+    private static func normalizedPort(_ value: Int) -> Int { (1024...65535).contains(value) ? value : 8686 }
 
     private enum CodingKeys: String, CodingKey {
         case mountPath, profile, autoCleanup, cleanupDelaySeconds, openFinderAfterMount, infusePort, automaticUpdateCheck
@@ -89,14 +96,19 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         let defaults = AppSettings()
+        // One malformed or newer key must not reset unrelated preferences
+        // such as the mount location or an explicit opt-out from update checks.
+        func value<T: Decodable>(_ key: CodingKeys, _ fallback: T) -> T {
+            (try? values.decode(T.self, forKey: key)) ?? fallback
+        }
         self.init(
-            mountPath: try values.decodeIfPresent(String.self, forKey: .mountPath) ?? defaults.mountPath,
-            profile: try values.decodeIfPresent(CacheProfile.self, forKey: .profile) ?? defaults.profile,
-            autoCleanup: try values.decodeIfPresent(Bool.self, forKey: .autoCleanup) ?? defaults.autoCleanup,
-            cleanupDelaySeconds: min(600, max(15, try values.decodeIfPresent(Int.self, forKey: .cleanupDelaySeconds) ?? 60)),
-            openFinderAfterMount: try values.decodeIfPresent(Bool.self, forKey: .openFinderAfterMount) ?? true,
-            infusePort: try values.decodeIfPresent(Int.self, forKey: .infusePort) ?? 8686,
-            automaticUpdateCheck: try values.decodeIfPresent(Bool.self, forKey: .automaticUpdateCheck) ?? true
+            mountPath: value(.mountPath, defaults.mountPath),
+            profile: value(.profile, defaults.profile),
+            autoCleanup: value(.autoCleanup, defaults.autoCleanup),
+            cleanupDelaySeconds: value(.cleanupDelaySeconds, defaults.cleanupDelaySeconds),
+            openFinderAfterMount: value(.openFinderAfterMount, defaults.openFinderAfterMount),
+            infusePort: value(.infusePort, defaults.infusePort),
+            automaticUpdateCheck: value(.automaticUpdateCheck, defaults.automaticUpdateCheck)
         )
     }
 }

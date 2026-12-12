@@ -52,21 +52,20 @@ public struct WebDAVCredentials: Codable, Equatable, Sendable {
     /// Returns the saved credentials, or creates them. A link or a damaged
     /// file is replaced, never followed.
     public static func loadOrCreate(at url: URL) throws -> WebDAVCredentials {
-        let manager = FileManager.default
-        if let attributes = try? manager.attributesOfItem(atPath: url.path),
-           attributes[.type] as? FileAttributeType == .typeRegular,
-           let data = try? Data(contentsOf: url),
-           let saved = try? JSONDecoder().decode(WebDAVCredentials.self, from: data),
-           saved.isValid {
-            try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        func existing() throws -> WebDAVCredentials? {
+            guard let data = try PrivateStateFile.read(url),
+                  let saved = try? JSONDecoder().decode(Self.self, from: data),
+                  saved.isValid else { return nil }
             return saved
         }
-        let created = try generate()
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        // An atomic write renames over the path, replacing a link itself.
-        try encoder.encode(created).write(to: url, options: .atomic)
-        try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-        return created
+        if let saved = try existing() { return saved }
+        return try PrivateStateFile.withRepairLock(for: url) {
+            if let saved = try existing() { return saved }
+            let created = try generate()
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try PrivateStateFile.publish(encoder.encode(created), to: url)
+            return created
+        }
     }
 }

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Captures only one mount attempt. The engine writes most errors to its log
@@ -6,12 +7,15 @@ public final class MountAttemptDiagnostics: @unchecked Sendable {
     private let lock = NSLock()
     private var captured = Data()
     private let logFile: URL
-    private let initialLogSize: UInt64
+    private let initial: (device: dev_t, inode: ino_t, size: UInt64)?
     private static let limit = 64 * 1024
 
     public init(logFile: URL) {
         self.logFile = logFile
-        initialLogSize = (try? FileManager.default.attributesOfItem(atPath: logFile.path)[.size] as? NSNumber)?.uint64Value ?? 0
+        if let (handle, info) = EngineLogTail.snapshot(logFile) {
+            initial = (info.st_dev, info.st_ino, UInt64(info.st_size))
+            try? handle.close()
+        } else { initial = nil }
     }
 
     public func append(_ data: Data) {
@@ -25,22 +29,30 @@ public final class MountAttemptDiagnostics: @unchecked Sendable {
         lock.lock()
         let output = String(decoding: captured, as: UTF8.self)
         lock.unlock()
-        guard let handle = try? FileHandle(forReadingFrom: logFile) else { return output }
+        guard let (handle, info) = EngineLogTail.snapshot(logFile) else { return output }
         defer { try? handle.close() }
-        guard let size = try? handle.seekToEnd() else { return output }
-        // Never classify a new failure using an older attempt's log entries.
-        let start = size < initialLogSize ? 0 : initialLogSize
+        let size = UInt64(info.st_size)
+        let start: UInt64
+        if let initial, initial.device == info.st_dev, initial.inode == info.st_ino, size >= initial.size {
+            start = initial.size
+        } else { start = 0 } // Truncated, missing at startup, or rotated and replaced.
         let boundedStart = max(start, size > UInt64(Self.limit) ? size - UInt64(Self.limit) : 0)
-        guard (try? handle.seek(toOffset: boundedStart)) != nil,
-              let data = try? handle.read(upToCount: Self.limit) else { return output }
+        guard boundedStart < size, (try? handle.seek(toOffset: boundedStart)) != nil,
+              var data = try? handle.read(upToCount: Int(size - boundedStart)) else { return output }
+        if !EngineLogTail.isLineStart(handle, at: boundedStart) {
+            guard let lf = data.firstIndex(of: UInt8(ascii: "\n")) else { return output }
+            data = Data(data.suffix(from: data.index(after: lf)))
+        }
         return output + "\n" + String(decoding: data, as: UTF8.self)
     }
 
     public static func isBusyFailure(output: String) -> Bool {
-        output.lowercased().split(whereSeparator: \.isNewline).contains(where: {
-            ($0.contains("mount_macfuse") || $0.contains("fuse"))
-                && ($0.contains("resource busy") || $0.contains("error 16") || $0.contains("error: 16"))
-        })
+        output.lowercased().split(whereSeparator: \.isNewline).contains { line in
+            guard line.contains("fuse") else { return false }
+            if line.contains("resource busy") { return true }
+            let words = line.split { !$0.isLetter && !$0.isNumber && $0 != "_" }
+            return zip(words, words.dropFirst()).contains { $0 == "error" && $1 == "16" }
+        }
     }
 
     public static func failureMessage(status: Int32, output: String) -> String {

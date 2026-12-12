@@ -9,6 +9,25 @@ private func check(_ condition: @autoclosure () -> Bool, _ message: String) {
     }
 }
 
+if CommandLine.arguments.count == 4, CommandLine.arguments[1] == "--test-write-pipes" {
+    try writePipeFixture(CommandLine.arguments[2], CommandLine.arguments[3])
+    exit(0)
+}
+if CommandLine.arguments.dropFirst().elementsEqual(["--process-only"]) {
+    try await runIsolatedProcessChecks()
+    exit(0)
+}
+try await runRequestIdentityChecks()
+if CommandLine.arguments.dropFirst().elementsEqual(["--identity-only"]) { exit(0) }
+
+if CommandLine.arguments.dropFirst().elementsEqual(["--cache-policy-only"]) {
+    try await runCachePolicyChecks()
+    exit(0)
+}
+try await runWebDAVInteropChecks()
+if CommandLine.arguments.dropFirst().elementsEqual(["--interop-only"]) { exit(0) }
+try await runCachePolicyChecks()
+
 let temporaryRoot = FileManager.default.temporaryDirectory
     .appendingPathComponent("QuarkFS-Smoke-\(UUID().uuidString)", isDirectory: true)
 defer { try? FileManager.default.removeItem(at: temporaryRoot) }
@@ -233,6 +252,8 @@ check(
     "未加载 macFUSE 时不应报告就绪"
 )
 
+try runBoundedPipeChecks()
+
 // Large writes to both pipes must finish without waiting for a full pipe.
 let noisy = try ProcessRunner.run(
     executable: URL(fileURLWithPath: "/bin/zsh"),
@@ -353,14 +374,10 @@ let roundtrip = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().e
 check(roundtrip == custom, "自定义连接设置应可持久化")
 check(AppSettings(infusePort: 0).infusePort == 8686, "无效端口不能传入引擎")
 
-// Quark refuses large files to the web page (code 23018); the engine must
-// identify as the PC client for the download link and the CDN transfer.
-let quarkPCUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 Safari/537.36 Channel/pckk_other_ch"
+// The engine and QR transport share the public app identity (see the offline identity gate).
 let runtimeConfigText = try RuntimeConfiguration.text(obscuredCookie: "obscured-value")
-check(runtimeConfigText
-      == "[quark]\ntype = quark\ncookie = obscured-value\nuser_agent = \(quarkPCUserAgent)\n",
-      "运行配置必须包含 quark 远端、登录信息和夸克 PC 客户端标识")
-check(RuntimeConfiguration.quarkClientUserAgent == quarkPCUserAgent, "夸克 PC 客户端标识必须与预期一致")
+check(runtimeConfigText == "[quark]\ntype = quark\ncookie = obscured-value\nuser_agent = QuarkFS\n",
+      "运行配置只使用 QuarkFS 自身标识")
 for invalid in ["", "line\nuser_agent = other", "with space"] {
     do {
         _ = try RuntimeConfiguration.text(obscuredCookie: invalid)
@@ -398,47 +415,7 @@ check((try? FileManager.default.destinationOfSymbolicLink(atPath: paths.webDAVCr
 let secretTargetText = try String(contentsOf: secretTarget, encoding: .utf8)
 check(secretTargetText.contains(String(repeating: "a", count: 40)), "替换链接不能修改链接目标")
 
-// A leftover engine from a crashed app is stopped only when the record still
-// names the same process, launchd adopted it and its arguments are ours.
-func orphanedSleep(_ seconds: String) throws -> Int32 {
-    let result = try ProcessRunner.run(executable: URL(fileURLWithPath: "/bin/sh"),
-                                       arguments: ["-c", "/bin/sleep \(seconds) >/dev/null 2>&1 & echo $!"])
-    return Int32(result.standardOutput.trimmingCharacters(in: .whitespacesAndNewlines)) ?? -1
-}
-func waitForExit(_ pid: Int32) async -> Bool {
-    for _ in 0..<40 where kill(pid, 0) == 0 { try? await Task.sleep(for: .milliseconds(50)) }
-    return kill(pid, 0) != 0
-}
-let recordURL = paths.webDAVEngineRecord
-let orphan = try orphanedSleep("41")
-defer { kill(orphan, SIGKILL) }
-check(orphan > 0, "测试用遗留进程必须启动")
-try EngineProcessRecord(runningProcess: orphan)!.save(to: recordURL)
-let stoppedForeign = await EngineProcessRecord.stopOrphan(recordAt: recordURL, requiredArgument: "/other/rclone.conf")
-check(!stoppedForeign && kill(orphan, 0) == 0, "参数不属于本应用的进程不能被停止")
-check(!FileManager.default.fileExists(atPath: recordURL.path), "不匹配的进程记录必须删除")
-let staleRecord = EngineProcessRecord(runningProcess: orphan)!
-try Data(String(decoding: try JSONEncoder().encode(staleRecord), as: UTF8.self)
-    .replacingOccurrences(of: "\"startSeconds\":\(staleRecord.startSeconds)", with: "\"startSeconds\":\(staleRecord.startSeconds - 1)").utf8)
-    .write(to: recordURL)
-let stoppedReused = await EngineProcessRecord.stopOrphan(recordAt: recordURL, requiredArgument: "41")
-check(!stoppedReused && kill(orphan, 0) == 0, "进程号被复用时不能停止新进程")
-let ownChild = Process()
-ownChild.executableURL = URL(fileURLWithPath: "/bin/sleep")
-ownChild.arguments = ["42"]
-try ownChild.run()
-defer { ownChild.terminate() }
-try EngineProcessRecord(runningProcess: ownChild.processIdentifier)!.save(to: recordURL)
-let stoppedOwned = await EngineProcessRecord.stopOrphan(recordAt: recordURL, requiredArgument: "42")
-check(!stoppedOwned && ownChild.isRunning && FileManager.default.fileExists(atPath: recordURL.path),
-      "仍属于运行中应用的引擎不能被停止")
-try EngineProcessRecord(runningProcess: orphan)!.save(to: recordURL)
-let stoppedOrphan = await EngineProcessRecord.stopOrphan(recordAt: recordURL, requiredArgument: "41")
-let orphanExited = await waitForExit(orphan)
-check(stoppedOrphan && orphanExited, "本应用遗留的引擎必须被停止")
-check(!FileManager.default.fileExists(atPath: recordURL.path), "停止遗留引擎后必须删除记录")
-let stoppedMissing = await EngineProcessRecord.stopOrphan(recordAt: recordURL, requiredArgument: "41")
-check(!stoppedMissing, "没有记录时不能停止任何进程")
+try await runOrphanRecoveryChecks(recordURL: paths.webDAVEngineRecord)
 
 let configURL = paths.runtimeConfig
 try RuntimeConfiguration.write(obscuredCookie: "obscured-value", to: configURL)
@@ -468,7 +445,7 @@ RuntimeConfiguration.remove(at: configURL)
 check(!FileManager.default.fileExists(atPath: configURL.path) && !FileManager.default.fileExists(atPath: leftoverTemp.path),
       "清理运行配置时必须一并删除遗留的 .rclone-*.tmp 临时文件")
 
-let validDAV = Data("<D:multistatus xmlns:D=\"DAV:\"><D:response><D:propstat><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>".utf8)
+let validDAV = Data("<D:multistatus xmlns:D=\"DAV:\"><D:response><D:href>/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>".utf8)
 check(WebDAVHealth.evaluate(status: 207, data: validDAV) == .ready, "成功的 WebDAV 目录响应应通过检查")
 check(WebDAVHealth.evaluate(status: 200, data: Data("<html>other server</html>".utf8)) != .ready, "其他 HTTP 服务不能被误报为 Infuse 已就绪")
 check(WebDAVHealth.evaluate(status: 207, data: Data("error".utf8)) != .ready, "无效的目录响应不能报就绪")
@@ -482,7 +459,7 @@ check(WebDAVHealth.evaluate(status: 207, data: Data(truncatedDAV)) != .ready,
 let unrelatedXML = Data("<multistatus><response><propstat><status>HTTP/1.1 200 OK</status></propstat></response></multistatus>".utf8)
 check(WebDAVHealth.evaluate(status: 207, data: unrelatedXML) != .ready,
       "没有 DAV 命名空间的 XML 不能被误报为 WebDAV")
-let defaultNamespaceDAV = Data("<multistatus xmlns=\"DAV:\"><response><propstat><status>HTTP/1.1 200 Success</status></propstat></response></multistatus>".utf8)
+let defaultNamespaceDAV = Data("<multistatus xmlns=\"DAV:\"><response><href>/</href><propstat><prop><resourcetype><collection/></resourcetype></prop><status>HTTP/1.1 200 Success</status></propstat></response></multistatus>".utf8)
 check(WebDAVHealth.evaluate(status: 207, data: defaultNamespaceDAV) == .ready,
       "DAV 默认命名空间及合法的成功原因短语应通过检查")
 

@@ -4,6 +4,8 @@ QuarkFS 的 SwiftUI 控制面板、缓存安全边界、钥匙串封装、Infuse
 
 ## 1. rclone 与 Quark Drive 后端
 
+QuarkFS 在校验过的固定版本上游源码副本上设置本项目的客户端标识，原生请求不声明浏览器页面来源。Quark 读取路径新增分段完整性检查和有限的同身份重试，VFS 遵循终止错误；修改前后源码均校验 SHA-256，发布前离线核对引擎默认值。实现见 Scripts/engine-profile.py、Scripts/engine-integrity.py 与 Engine/；未更改上游版权与许可证。随包附有固定提交的 rclone 原始许可证（发行包 Documentation/rclone-COPYING）；仓库副本位于 Resources/ThirdParty/rclone-COPYING。
+
 - 项目：[rclone/rclone](https://github.com/rclone/rclone)
 - Quark 后端讨论：[PR #9662 — quark: add Quark Drive backend](https://github.com/rclone/rclone/pull/9662)
 - 实际构建来源：[zly2006/rclone@47a62e1b6081b5b65664e5e8f2fa7477eba9bd6f](https://github.com/zly2006/rclone/tree/47a62e1b6081b5b65664e5e8f2fa7477eba9bd6f)
@@ -13,7 +15,7 @@ QuarkFS 的 SwiftUI 控制面板、缓存安全边界、钥匙串封装、Infuse
 
 QuarkFS 的构建脚本不会从漂移的分支拉取代码，而是下载上面的固定提交并校验 SHA-256。发布包中的 `Contents/Resources/Engine/rclone` 是独立的可执行组件，版权归 rclone 的作者所有，采用 rclone 自己的 MIT 许可证；它没有和 QuarkFS 的 Swift 代码链接成一个库，QuarkFS 的许可证不改变 rclone 的版权归属。
 
-要取得对应源码，可以直接打开固定提交页面或运行构建脚本重新下载。若重新分发包含 rclone 的二进制包，请保留下面的 rclone 版权声明和许可声明。引擎还包含它依赖的 Go 模块，各自的许可证以锁定提交的 `go.mod` 所列模块为准。本项目没有对 rclone 源码做本地修改。
+要取得对应源码，可以直接打开固定提交页面或运行构建脚本重新下载。若重新分发包含 rclone 的二进制包，请保留下面的 rclone 版权声明和许可声明。引擎还包含它依赖的 Go 模块，各自的许可证以锁定提交的 `go.mod` 所列模块为准。构建时对临时源码副本应用上文披露的 QuarkFS 客户端标识配置；对应代码和前后哈希见 [引擎构建说明](docs/ENGINE-PROFILE.md)。
 
 rclone 的许可证原文（锁定提交的 `COPYING`）：
 

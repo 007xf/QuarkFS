@@ -15,6 +15,7 @@ if [[ ! -x "$ENGINE" ]]; then
   exit 1
 fi
 
+python3 "$PROJECT_DIR/Scripts/engine-profile.py" verify "$ENGINE"
 ENGINE_ARCHES="$(lipo -archs "$ENGINE" 2>/dev/null || true)"
 if [[ -z "$ENGINE_ARCHES" ]]; then
   print "无法识别引擎架构。"
@@ -63,6 +64,13 @@ done
 
 TEMP_MAIN="$PROJECT_DIR/.build/QuarkFS-arm64"
 cp "${MAIN_BINARIES[1]}" "$TEMP_MAIN"
+# Keep the local dSYM/objects for diagnosis; do not put source or object paths
+# from the developer's checkout in the distributed executable.
+/usr/bin/strip -S "$TEMP_MAIN"
+if LC_ALL=C grep -aFq -- "$PROJECT_DIR/" "$TEMP_MAIN"; then
+  print "发布程序仍含本机构建路径，已停止打包。"
+  exit 1
+fi
 
 PACKAGING_STAGE="$(mktemp -d "$PROJECT_DIR/.build/packaging.XXXXXX")"
 trap '[[ -z "$PACKAGING_STAGE" ]] || rm -rf "$PACKAGING_STAGE"' EXIT
@@ -82,6 +90,15 @@ cp "$PROJECT_DIR/README.zh-CN.md" "$APP_DIR/Contents/Resources/Documentation/REA
 cp "$PROJECT_DIR/THIRD_PARTY_NOTICES.md" "$APP_DIR/Contents/Resources/Documentation/THIRD_PARTY_NOTICES.md"
 cp "$PROJECT_DIR/05 更新记录.md" "$APP_DIR/Contents/Resources/Documentation/CHANGELOG.md"
 cp "$PROJECT_DIR/LICENSE" "$APP_DIR/Contents/Resources/Documentation/LICENSE"
+cp "$PROJECT_DIR/Resources/ThirdParty/rclone-COPYING" "$APP_DIR/Contents/Resources/Documentation/rclone-COPYING"
+# Keep bundled README artwork and relative architecture/provenance links usable offline.
+mkdir -p "$APP_DIR/Contents/Resources/Documentation/docs/decisions"
+cp "$PROJECT_DIR"/docs/{architecture,ENGINE-PROFILE}.md "$APP_DIR/Contents/Resources/Documentation/docs/"
+cp "$PROJECT_DIR/docs/decisions/0001-keep-native-control-and-engine.md" \
+   "$PROJECT_DIR/docs/decisions/0002-bound-provider-media-reads.md" \
+   "$APP_DIR/Contents/Resources/Documentation/docs/decisions/"
+mkdir -p "$APP_DIR/Contents/Resources/Documentation/docs/images"
+cp "$PROJECT_DIR"/docs/images/{window,menubar,update}-{light,dark}.png "$APP_DIR/Contents/Resources/Documentation/docs/images/"
 cp "$PROJECT_DIR/01 项目说明.md" "$APP_DIR/Contents/Resources/Documentation/PROJECT_OVERVIEW.md"
 cp "$PROJECT_DIR/02 安装与使用.md" "$APP_DIR/Contents/Resources/Documentation/INSTALL.md"
 cp "$PROJECT_DIR/04 免责声明.md" "$APP_DIR/Contents/Resources/Documentation/DISCLAIMER.md"

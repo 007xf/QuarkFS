@@ -44,6 +44,7 @@ final class QRLoginViewModel: ObservableObject {
                         try Task.checkCancellation()
                         statusText = "正在保存登录信息…"
                         let saved = await onSuccess(cookie)
+                        guard !Task.isCancelled, currentAttempt == attempt else { return }
                         isWorking = false
                         if !saved {
                             // The QR code is spent; offer a new one with the reason.

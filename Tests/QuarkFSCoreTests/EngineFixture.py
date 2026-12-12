@@ -122,7 +122,7 @@ elif "webdav" in args:
                 self.end_headers()
                 self.wfile.write(body)
                 return
-            body = b'<D:multistatus xmlns:D="DAV:"><D:response><D:propstat><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>'
+            body = b'<D:multistatus xmlns:D="DAV:"><D:response><D:href>/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>'
             self.send_response(207)
             self.send_header("Content-Type", "application/xml")
             self.send_header("Content-Length", str(len(body)))
@@ -132,8 +132,7 @@ elif "webdav" in args:
         def do_GET(self):
             if not self.authorized():
                 return
-            # Reproduce the engine's log when Quark refuses a large file to the
-            # web client: per-read 23018 errors followed by the VFS giving up.
+            # A synthetic service refusal: report it rather than claiming success.
             name = self.path.strip("/")
             if name.endswith("size-limit.mkv") and "--log-file" in args:
                 stamp = time.strftime("%Y/%m/%d %H:%M:%S")
@@ -161,6 +160,9 @@ elif "webdav" in args:
         def log_message(self, *_):
             pass
 
+    # Simulate a normal cold start without contacting a remote or mounting a volume.
+    if (support / "fixture-delayed-bind").exists():
+        time.sleep(3.2)
     http.server.HTTPServer((host, int(port)), Handler).serve_forever()
 else:
     sys.exit(1)

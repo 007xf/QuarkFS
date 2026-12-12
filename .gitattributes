@@ -1,0 +1,2 @@
+# Preserve the byte-identical upstream license, including its final blank line.
+Resources/ThirdParty/rclone-COPYING -text whitespace=-blank-at-eof

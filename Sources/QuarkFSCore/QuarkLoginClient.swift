@@ -41,7 +41,6 @@ public enum QuarkLoginError: LocalizedError {
 public final class QuarkLoginClient: @unchecked Sendable {
     private let storage: HTTPCookieStorage
     private let session: URLSession
-    private let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/127.0.0.0 Safari/537.36"
 
     private let uop = URL(string: "https://uop.quark.cn")!
     private let pan = URL(string: "https://pan.quark.cn")!
@@ -70,7 +69,7 @@ public final class QuarkLoginClient: @unchecked Sendable {
             URLQueryItem(name: "v", value: "1.2"),
             URLQueryItem(name: "request_id", value: requestID)
         ]
-        let response: QRResponse = try await getJSON(components.url!, origin: pan)
+        let response: QRResponse = try await getJSON(components.url!)
         guard response.status == 2_000_000 else {
             throw QuarkLoginError.provider(status: response.status, message: response.message ?? "未知错误")
         }
@@ -101,7 +100,7 @@ public final class QuarkLoginClient: @unchecked Sendable {
             URLQueryItem(name: "token", value: login.token),
             URLQueryItem(name: "request_id", value: login.requestID)
         ]
-        let response: QRResponse = try await getJSON(components.url!, origin: pan)
+        let response: QRResponse = try await getJSON(components.url!)
         switch response.status {
         case 50_004_001:
             return .waitingForScan
@@ -126,7 +125,7 @@ public final class QuarkLoginClient: @unchecked Sendable {
             URLQueryItem(name: "st", value: serviceTicket),
             URLQueryItem(name: "lw", value: "scan")
         ]
-        let accountResponse: AccountResponse = try await getJSON(account.url!, origin: pan)
+        let accountResponse: AccountResponse = try await getJSON(account.url!)
         guard accountResponse.success == true else {
             throw QuarkLoginError.provider(status: -1, message: accountResponse.message ?? "账号验证失败")
         }
@@ -143,7 +142,7 @@ public final class QuarkLoginClient: @unchecked Sendable {
             URLQueryItem(name: "_page", value: "1"),
             URLQueryItem(name: "_size", value: "1")
         ]
-        let listingResponse: GenericResponse = try await getJSON(listing.url!, origin: pan)
+        let listingResponse: GenericResponse = try await getJSON(listing.url!)
         guard listingResponse.code == 0,
               listingResponse.status == nil || listingResponse.status == 0 || listingResponse.status == 200 else {
             throw QuarkLoginError.provider(
@@ -166,12 +165,10 @@ public final class QuarkLoginClient: @unchecked Sendable {
         return values.sorted().joined(separator: "; ")
     }
 
-    private func getJSON<T: Decodable>(_ url: URL, origin: URL) async throws -> T {
+    private func getJSON<T: Decodable>(_ url: URL) async throws -> T {
         var request = URLRequest(url: url)
         request.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
-        request.setValue(origin.absoluteString, forHTTPHeaderField: "Origin")
-        request.setValue(origin.absoluteString + "/", forHTTPHeaderField: "Referer")
-        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(RuntimeConfiguration.requestUserAgent, forHTTPHeaderField: "User-Agent")
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw QuarkLoginError.invalidResponse }
         guard (200..<300).contains(http.statusCode) else {

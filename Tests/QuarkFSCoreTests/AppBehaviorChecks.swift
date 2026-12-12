@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Darwin
 import Foundation
 import QuarkFSCore
@@ -104,8 +105,85 @@ private struct FakeSystem {
     }
 }
 
+/// Keep a real file read in flight until the test changes its generation.
+private actor DiagnosticReadGate {
+    private var didEnter = false
+    private var released = false
+    private var waiter: CheckedContinuation<Void, Never>?
+    var entered: Bool { didEnter }
+    func read(_ tail: EngineLogTail) async -> [EngineIssue] {
+        didEnter = true
+        if !released { await withCheckedContinuation { waiter = $0 } }
+        return tail.readNewLines().compactMap(EngineIssue.classify)
+    }
+    func release() { released = true; waiter?.resume(); waiter = nil }
+}
+
 @main
 struct AppBehaviorChecks {
+    @MainActor static func checkDiagnosticGeneration(root: URL, suite: String) async throws {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = AppModel(credentialStore: TestCredentials(), defaults: defaults,
+                             paths: AppPaths(baseDirectory: root.appendingPathComponent("Support")),
+                             updateTransport: StubUpdateTransport().makeTransport())
+        for scenario in ["replaced", "cancelled", "current"] {
+            let file = root.appendingPathComponent("engine-\(scenario).log")
+            try Data().write(to: file)
+            let tail = EngineLogTail(url: file)
+            try Data("INFO : demo.mp4: too many errors\nINFO : demo.mp4: too many errors\n".utf8).write(to: file)
+            let gate = DiagnosticReadGate()
+            var current = true
+            let task = model.monitorEngineLog(tail, source: scenario, interval: .milliseconds(1),
+                                               read: { await gate.read($0) }, isCurrent: { current })
+            let clock = ContinuousClock()
+            let deadline = clock.now.advanced(by: .seconds(3))
+            while !(await gate.entered), clock.now < deadline { try await Task.sleep(for: .milliseconds(2)) }
+            let entered = await gate.entered
+            if !entered { task.cancel(); await gate.release() }
+            try require(entered, "diagnostic read entered before the state change")
+            if scenario == "replaced" { current = false }
+            if scenario == "cancelled" { task.cancel() }
+            await gate.release()
+            if scenario == "current" {
+                let delivered = await waitUntil { model.logs.contains { $0.contains("current：") } }
+                task.cancel(); await task.value
+                try require(delivered && model.logs.count == 1 && model.readIssue?.contains("demo.mp4") == true,
+                            "current generation publishes the genuine file diagnostic once")
+            } else {
+                await task.value
+                try require(model.logs.isEmpty && model.readIssue == nil,
+                            "discard \(scenario) log reads finishing after the generation changed")
+            }
+        }
+        let file = root.appendingPathComponent("multiple.log")
+        try Data().write(to: file)
+        let monitor = model.monitorEngineLog(EngineLogTail(url: file), source: "multiple", interval: .milliseconds(1),
+            read: { _ in [.downloadSizeLimit(file: "one.mp4"), .repeatedReadFailures(file: "one.mp4"),
+                         .repeatedReadFailures(file: "two.mp4")] }, isCurrent: { true })
+        let secondFileReported = await waitUntil { model.readIssue?.contains("two.mp4") == true }
+        monitor.cancel()
+        await monitor.value
+        try require(secondFileReported, "the cause for one file must not hide another file's failure")
+        var publications = 0
+        let subscription = model.$logs.dropFirst().sink { _ in publications += 1 }
+        model.appendEngineOutput((0..<512).map { "line-\($0)" }.joined(separator: "\n"))
+        let bodies = model.logs.map { String($0.dropFirst(10)) }
+        try require(bodies == (392..<512).map { "line-\($0)" }, "last 120 timestamped lines stay ordered")
+        try require(publications == 1, "one burst publishes the retained log once")
+        model.appendEngineOutput("\n\r\n")
+        try require(publications == 1, "empty input does not publish")
+        model.appendEngineOutput("  keep indentation  \r\nnext")
+        let tail = model.logs.suffix(2)
+        try require(tail.map { String($0.dropFirst(10)) } == ["  keep indentation  ", "next"] &&
+                    tail.allSatisfy { $0.dropFirst(2).first == ":" && $0.dropFirst(5).first == ":" &&
+                                     $0.dropFirst(8).prefix(2) == "  " },
+                    "local HH:mm:ss stamp and whitespace are preserved for small bursts")
+        withExtendedLifetime(subscription) {}
+        print("PASS: stale/cancelled reads discarded; current duplicate delivered once; timestamped burst published once and bounded at 120")
+    }
+
     @MainActor static func main() async throws {
         if CommandLine.arguments.count == 5, CommandLine.arguments[1] == "--crash-after-bootstrap" {
             try await crashAfterBootstrap(support: URL(fileURLWithPath: CommandLine.arguments[2]),
@@ -129,10 +207,59 @@ struct AppBehaviorChecks {
         setup.engine = EngineInspection(path: "fixture", isQuarkCapable: true, mountCommand: "nfsmount", version: nil, problem: nil)
         try require(setup.needsSetup, "an engine without cmount is not considered fully configured")
 
-        let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-            .appendingPathComponent(".build/AppBehavior-\(UUID().uuidString)")
+        // Use valid, isolated test mount targets even for an external checkout.
+        let root = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("QuarkFS-AppBehavior-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let suite = "QuarkFS.Tests.\(UUID().uuidString)"
+        let mode = CommandLine.arguments.dropFirst()
+        if mode.elementsEqual(["--login-only"]) {
+            do {
+                try await checkLoginDuringOtherWork(root: root, suite: suite)
+                print("PASS: login handoff, cancellation before commit and sheet dismissal after commit")
+            } catch { FileHandle.standardError.write(Data("FAIL: \(error.localizedDescription)\n".utf8)); exit(1) }
+            return
+        }
+        if mode.elementsEqual(["--diagnostics-metrics"]) {
+            let defaults = UserDefaults(suiteName: suite)!
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let model = AppModel(credentialStore: TestCredentials(), defaults: defaults,
+                                 paths: AppPaths(baseDirectory: root), updateTransport: StubUpdateTransport().makeTransport())
+            let payload = (0..<512).map { "sample-\($0)" }.joined(separator: "\n")
+            model.appendEngineOutput("warmup")
+            var publications = 0
+            let sub = model.$logs.dropFirst().sink { _ in publications += 1 }
+            let start = DispatchTime.now().uptimeNanoseconds
+            for _ in 0..<8 { model.appendEngineOutput(payload) }
+            let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+            withExtendedLifetime(sub) {}
+            try require(model.logs.count == 120 && model.logs.last?.hasSuffix("sample-511") == true, "benchmark output verified")
+            print("{\"elapsed_ms\":\(ms),\"publications\":\(publications)}")
+            return
+        }
+        if mode.isEmpty || mode.elementsEqual(["--diagnostics-only"]) {
+            do { try await checkDiagnosticGeneration(root: root, suite: suite) }
+            catch { FileHandle.standardError.write(Data("FAIL: \(error.localizedDescription)\n".utf8)); exit(1) }
+            if !mode.isEmpty { return }
+        }
+        if CommandLine.arguments.dropFirst().elementsEqual(["--interop-only"]) {
+            do { try await checkInteropRecordPublication(root: root, suite: suite) }
+            catch {
+                FileHandle.standardError.write(Data("FAIL: \(error.localizedDescription)\n".utf8))
+                exit(1)
+            }
+            return
+        }
+        if CommandLine.arguments.dropFirst().elementsEqual(["--lifecycle-only"]) {
+            do {
+                try await checkLifecycle(root: root, suite: suite)
+                try await checkCancelledQuit(root: root, suite: suite)
+                print("PASS: existing lifecycle / busy and unreadable quit preserve the bridge")
+                try await checkUnmountOutcomes(root: root, suite: suite)
+                print("PASS: existing lifecycle / delayed termination and cancelled mount")
+            } catch { FileHandle.standardError.write(Data("FAIL: \(error.localizedDescription)\n".utf8)); exit(1) }
+            return
+        }
         try await checkRecordedBridgeRecovery(root: root, suite: suite)
         print("PASS: relaunch honors recorded and legacy cache profiles and preserves a live recorded bridge")
         try await checkStoppedBridgeProfileChange(root: root, suite: suite)
@@ -145,6 +272,8 @@ struct AppBehaviorChecks {
             return
         }
 
+        try await checkLifecycle(root: root, suite: suite)
+        try await checkInteropRecordPublication(root: root, suite: suite)
         let paths = AppPaths(baseDirectory: root.appendingPathComponent("Support"))
         let defaults = UserDefaults(suiteName: suite)!
         let credentials = TestCredentials()
@@ -196,7 +325,7 @@ struct AppBehaviorChecks {
                         && clipboardTypes.contains(NSPasteboard.PasteboardType("org.nspasteboard.TransientType")),
                         "the copied WebDAV password is marked concealed and transient so clipboard managers skip it")
 
-            // A player reads a large file that Quark refuses to the web client.
+            // A service refusal is surfaced without retrying as another client.
             _ = await get(port: model.settings.infusePort, path: "/Movies/QuarkFS-size-limit.mkv", authorization: bridgeAuthorization)
             try require(await waitUntil { model.logs.contains { $0.contains("23018") && $0.contains("QuarkFS-size-limit.mkv") } },
                         "an engine read refused by Quark (code 23018) is reported in the activity log")
@@ -211,8 +340,8 @@ struct AppBehaviorChecks {
                         && configLines.contains("cookie = \(fixtureObscured("test-only-cookie"))"),
                         "runtime config names the quark remote and carries the obscured Keychain cookie")
             try require(try permissions(of: paths.runtimeConfig) == 0o600, "runtime config is readable only by the user")
-            try require(configLines.contains("user_agent = \(quarkClientUserAgent)"),
-                        "engine requests download links as the Quark PC client, not as the web page")
+            try require(configLines.contains("user_agent = QuarkFS"),
+                        "the running engine config identifies the application truthfully")
             try require(configLines.count == 4, "runtime config contains only the remote type, cookie and user agent")
             try require(model.preflight.hasCompletedCheck, "the first live preflight resolves setup visibility")
             let webDAVSample = paths.infuseCacheDirectory.appendingPathComponent("sample")
@@ -557,6 +686,27 @@ struct AppBehaviorChecks {
             try require(acceptedAfterWaiting && credentials.current == "qr-test-only-cookie" && !model.showingLogin,
                         "a login completed during cache cleanup is saved once the cleanup finishes")
             try require(model.infuseBridgeRunning, "the bridge runs with the new login")
+            // saveCredential dismisses the sheet after committing. Simulate
+            // QRLoginView.onDisappear cancelling its task at precisely this point.
+            model.showingLogin = true
+            let committed = Task { await model.saveCookieFromQR("sheet-dismiss-test-only-cookie") }
+            try require(await waitUntil { !model.showingLogin }, "successful credential save dismisses the sheet")
+            committed.cancel()
+            let saved = await committed.value
+            try require(saved && credentials.current == "sheet-dismiss-test-only-cookie" && model.infuseBridgeRunning,
+                        "dismissal after commit must not cancel the new bridge")
+
+            // A dismissed sheet cancels its QR task. A cancellation before
+            // commit must not replace the account, even after cleanup.
+            let busy = Task { await model.clearCache() }
+            try require(await waitUntil { model.isBusy }, "second cache cleanup starts")
+            let cancelled = Task { await model.saveCookieFromQR("never-commit-fixture") }
+            cancelled.cancel()
+            let acceptedWhenCancelled = await cancelled.value
+            await busy.value
+            try require(!acceptedWhenCancelled && credentials.current == "sheet-dismiss-test-only-cookie" && model.infuseBridgeRunning,
+                        "a cancelled login must not modify credentials or the live bridge")
+
             try require(await model.shutdownNow(), "login-race model shuts down")
         } catch {
             try? fake.set(fake.unreadableMarker, false)
@@ -706,6 +856,198 @@ struct AppBehaviorChecks {
             try require((try? Data(contentsOf: mountSample)) == cacheData, "the profile change leaves mount cache intact")
         }
     }
+
+    /// Entirely local. Each case has its own support directory, account-free engine, synthetic
+    /// mount table, update transport and ephemeral port; never touch the installed service.
+    @MainActor private static func checkLifecycle(root: URL, suite: String) async throws {
+        var failures: [String] = []
+        for scenario in ["cold listener", "released despite nonzero exit", "unavailable unmount tool", "rotated diagnostics", "exact busy code", "cancelled graceful stop", "listener identity", "conditional engine discovery"] {
+            let paths = AppPaths(baseDirectory: root.appendingPathComponent("lifecycle-" + scenario))
+            try paths.prepare()
+            let fake = try FakeSystem(supportDirectory: paths.supportDirectory)
+            let suiteName = suite + "." + UUID().uuidString
+            let defaults = UserDefaults(suiteName: suiteName)!
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+            let model = AppModel(credentialStore: TestCredentials(), defaults: defaults, paths: paths,
+                                 system: fake.services, runningVersion: "1.2.2", openURL: { _ in },
+                                 updateTransport: StubUpdateTransport().makeTransport())
+            model.settings.mountPath = root.appendingPathComponent("mount-" + scenario).path
+            model.settings.profile = .balanced
+            model.settings.autoCleanup = false
+            model.settings.automaticUpdateCheck = false
+            let port = try freePort()
+            model.settings.infusePort = port
+            do {
+                switch scenario {
+                case "cold listener":
+                    try Data().write(to: paths.supportDirectory.appendingPathComponent("fixture-delayed-bind"))
+                    await model.bootstrap()
+                    try require(model.infuseBridgeRunning && model.infuseBridgeProcessIdentifier != nil,
+                                "3.2-second cold bind must not be reported as a failed startup")
+                    try require(await model.shutdownNow() && WebDAVHealth.isPortAvailable(port),
+                                "delayed engine stops and releases its own port")
+                case "released despite nonzero exit", "unavailable unmount tool":
+                    // Use the synthetic mount without bootstrapping an engine.
+                    try fake.addQuarkMount(at: model.settings.mountPath)
+                    await model.refreshPreflight()
+                    if scenario == "released despite nonzero exit" {
+                        try "#!/bin/zsh\n: > '\(fake.table.path)'\nexit 1\n".write(to: fake.services.unmount, atomically: false, encoding: .utf8)
+                        try require(await model.shutdownNow(), "a verified released volume may quit despite a racing nonzero umount result")
+                    } else {
+                        try FileManager.default.removeItem(at: fake.services.unmount)
+                        try require(!(await model.shutdownNow()), "an unavailable unmount tool must not authorize cleanup or exit")
+                        guard case .failed(let detail) = model.status else {
+                            throw NSError(domain: "QuarkFS.Tests", code: 1, userInfo: [NSLocalizedDescriptionKey: "missing unmount tool gives no recovery status"])
+                        }
+                        try require(model.hasActiveMount && detail.contains("卸载") && model.logs.last?.contains("卸载") == true,
+                                    "the still-mounted volume is preserved and a failed command has a visible diagnostic")
+                    }
+                case "rotated diagnostics":
+                    let log = paths.logFile
+                    let old = "old generation\n"
+                    try Data(old.utf8).write(to: log)
+                    let diagnostics = MountAttemptDiagnostics(logFile: log)
+                    try FileManager.default.moveItem(at: log, to: log.appendingPathExtension("1"))
+                    try Data("mount_macfuse: resource busy\n".utf8).write(to: log)
+                    try require(MountAttemptDiagnostics.isBusyFailure(output: diagnostics.text),
+                                "the first complete line of a longer replacement log belongs to this mount attempt")
+                case "listener identity":
+                    let sock = try listeningSocket(listenForConnections: false)
+                    var open = true
+                    defer { if open { close(sock.descriptor) } }
+                    let record = try requireRecord(getpid())
+                    try require(!record.ownsLoopbackListener(port: sock.port), "bound without LISTEN is not ready")
+                    try require(listen(sock.descriptor, 4) == 0 && record.ownsLoopbackListener(port: sock.port),
+                                "the owner of the exact loopback listener is recognized")
+                    let child = Process()
+                    child.executableURL = URL(fileURLWithPath: "/bin/sleep")
+                    child.arguments = ["20"]
+                    try child.run()
+                    defer { if child.isRunning { child.terminate() } }
+                    let childRecord = try requireRecord(child.processIdentifier)
+                    let childClaimsPort = childRecord.ownsLoopbackListener(port: sock.port)
+                    _ = await ProcessRunner.stop(child)
+                    try require(!childClaimsPort, "another live recorded PID is not the owner")
+                    var legacy = try JSONSerialization.jsonObject(with: JSONEncoder().encode(record)) as! [String: Any]
+                    legacy["startMicroseconds"] = record.startMicroseconds ^ 1
+                    let stale = try JSONDecoder().decode(EngineProcessRecord.self, from: JSONSerialization.data(withJSONObject: legacy))
+                    try require(!stale.ownsLoopbackListener(port: sock.port), "a PID match with the wrong start time is not the owner")
+                    close(sock.descriptor)
+                    open = false
+                    try require(!record.ownsLoopbackListener(port: sock.port), "closed socket is not a listener")
+                case "conditional engine discovery":
+                    let tool = paths.supportDirectory.appendingPathComponent("discovery-tool")
+                    let calls = paths.supportDirectory.appendingPathComponent("discovery-calls")
+                    let fallback = paths.supportDirectory.appendingPathComponent("need-fallback")
+                    let script = """
+                    #!/bin/sh
+                    printf '%s\\n' "$*" >> '\(calls.path)'
+                    case "$*" in
+                      version) echo fixture-version;;
+                      'help backends') echo quark;;
+                      'cmount --help') test ! -f '\(fallback.path)';;
+                      'nfsmount --help') exit 0;;
+                      *) exit 1;;
+                    esac
+                    """
+                    try script.write(to: tool, atomically: true, encoding: .utf8)
+                    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tool.path)
+                    let normal = EngineLocator.inspect(tool)
+                    let probes = try String(contentsOf: calls, encoding: .utf8).split(separator: "\n")
+                    try require(normal.mountCommand == "cmount" && probes.count == 3 && !probes.contains("nfsmount --help"),
+                                "do not run an unused fallback after discovering cmount (3 subprocesses instead of 4)")
+                    try Data().write(to: calls)
+                    try Data().write(to: fallback)
+                    let alternate = EngineLocator.inspect(tool)
+                    let alternateCalls = try String(contentsOf: calls, encoding: .utf8).split(separator: "\n")
+                    try require(alternate.mountCommand == "nfsmount" && alternateCalls.last == "nfsmount --help" && alternateCalls.count == 4,
+                                "when cmount is absent, the existing nfsmount fallback is still inspected")
+                case "cancelled graceful stop":
+                    let started = paths.supportDirectory.appendingPathComponent("child-started")
+                    let finished = paths.supportDirectory.appendingPathComponent("child-cleaned")
+                    let script = #"""
+                    import signal, sys, time
+                    from pathlib import Path
+                    def stop(*_):
+                        time.sleep(0.35)
+                        Path(sys.argv[2]).touch()
+                        sys.exit(0)
+                    signal.signal(signal.SIGTERM, stop)
+                    Path(sys.argv[1]).touch()
+                    while True: time.sleep(0.05)
+                    """#
+                    let child = Process()
+                    child.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+                    child.arguments = ["-c", script, started.path, finished.path]
+                    try child.run()
+                    defer { if child.isRunning { child.terminate() } }
+                    try require(await waitUntil { FileManager.default.fileExists(atPath: started.path) }, "fixture process started")
+                    let stopped = await Task {
+                        withUnsafeCurrentTask { $0?.cancel() }
+                        return await ProcessRunner.stop(child)
+                    }.value
+                    try require(stopped && FileManager.default.fileExists(atPath: finished.path),
+                                "caller cancellation must not skip the child’s graceful cleanup period or force SIGKILL early")
+                default:
+                    try require(!MountAttemptDiagnostics.isBusyFailure(output: "mount_macfuse: error 160") &&
+                                !MountAttemptDiagnostics.isBusyFailure(output: "mount_macfuse: error: 168"),
+                                "only errno 16, not unrelated longer error numbers, schedules a busy retry")
+                    try require(MountAttemptDiagnostics.isBusyFailure(output: "mount_macfuse: error: 16 (busy)"),
+                                "the genuine errno 16 still schedules a busy retry")
+                }
+                print("PASS: lifecycle / \(scenario)")
+            } catch {
+                failures.append("\(scenario): \(error.localizedDescription)")
+                print("FAIL: lifecycle / \(scenario): \(error.localizedDescription)")
+            }
+            try? Data().write(to: fake.table)
+            _ = await model.shutdownNow()
+        }
+        try require(failures.isEmpty, failures.joined(separator: "; "))
+    }
+
+    @MainActor private static func checkInteropRecordPublication(root: URL, suite: String) async throws {
+        let paths = AppPaths(baseDirectory: root.appendingPathComponent("PlayerState"))
+        try paths.prepare()
+        let fake = try FakeSystem(supportDirectory: paths.supportDirectory)
+        let defaultsName = suite + ".record-publication"
+        let defaults = UserDefaults(suiteName: defaultsName)!
+        defer { defaults.removePersistentDomain(forName: defaultsName) }
+        let port = try freePort()
+        let model = AppModel(credentialStore: TestCredentials(), defaults: defaults, paths: paths,
+                             system: fake.services, runningVersion: "1.2.2", openURL: { _ in },
+                             updateTransport: StubUpdateTransport().makeTransport())
+        model.settings.infusePort = port
+        model.settings.mountPath = root.appendingPathComponent("SyntheticMount").path
+        model.settings.profile = .balanced
+        model.settings.autoCleanup = false
+        model.settings.automaticUpdateCheck = false
+        let marker = paths.webDAVEngineRecord.appendingPathComponent("fixture-only.txt")
+        try FileManager.default.createDirectory(at: paths.webDAVEngineRecord, withIntermediateDirectories: false)
+        try Data("keep".utf8).write(to: marker)
+        do {
+            await model.bootstrap()
+            try require(!model.infuseBridgeActive && !model.infuseBridgeRunning && model.infuseBridgeProcessIdentifier == nil,
+                        "unpublished record stops the child instead of announcing readiness")
+            try require(model.infuseBridgeDetail.contains("进程记录") && WebDAVHealth.isPortAvailable(port),
+                        "UI explains the record failure and releases the fixture port")
+            try require((try? Data(contentsOf: marker)) == Data("keep".utf8), "stop/recovery never recursively deletes an unexpected directory")
+            try FileManager.default.removeItem(at: paths.webDAVEngineRecord) // This test's private fixture directory.
+            await model.restartInfuseBridge()
+            let record = EngineProcessRecord.load(from: paths.webDAVEngineRecord)
+            let hints = try JSONSerialization.jsonObject(with: Data(contentsOf: paths.webDAVEngineRecord)) as? [String: Any]
+            try require(model.infuseBridgeRunning && record?.pid == model.infuseBridgeProcessIdentifier && hints?["listenerPort"] as? Int == port && hints?["version"] as? String == "1.2.2"
+                        && hints?["maxConcurrentStreams"] as? Int == 1 && hints?["supportsRangeKeepAlive"] == nil,
+                        "retry publishes the real child, bound port, version and conservative advisory stream limit")
+            try require(await model.shutdownNow() && !FileManager.default.fileExists(atPath: paths.webDAVEngineRecord.path)
+                        && WebDAVHealth.isPortAvailable(port), "orderly stop retires the published record and listener")
+        } catch {
+            _ = await model.shutdownNow()
+            throw error
+        }
+        print("PASS: player record write failure, non-destructive cleanup, restart, metadata and shutdown (5 checks)")
+    }
+
 
     @MainActor private static func cacheCheckModel(root: URL, paths: AppPaths, defaults: UserDefaults,
                                                    credentials: TestCredentials, profile: CacheProfile = .zeroResidual,
@@ -1350,6 +1692,11 @@ struct AppBehaviorChecks {
         return condition()
     }
 
+    static func requireRecord(_ pid: Int32) throws -> EngineProcessRecord {
+        guard let record = EngineProcessRecord(runningProcess: pid) else { throw POSIXError(.ESRCH) }
+        return record
+    }
+
     static func require(_ condition: Bool, _ message: String) throws {
         guard condition else { throw NSError(domain: "QuarkFS.BehaviorTests", code: 1, userInfo: [NSLocalizedDescriptionKey: message]) }
     }
@@ -1358,7 +1705,6 @@ struct AppBehaviorChecks {
 
     /// The literal identity the engine must send; kept here so a change to
     /// the production value is a deliberate, reviewed test change.
-    static let quarkClientUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 Safari/537.36 Channel/pckk_other_ch"
 
     /// Mirrors EngineFixture.py `obscure -`.
     static func fixtureObscured(_ cookie: String) -> String {
@@ -1406,7 +1752,7 @@ struct AppBehaviorChecks {
     }
 
     /// A loopback listener that occupies a port, like another local service.
-    static func listeningSocket() throws -> (descriptor: Int32, port: Int) {
+    static func listeningSocket(listenForConnections: Bool = true) throws -> (descriptor: Int32, port: Int) {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw POSIXError(.EIO) }
         var addr = sockaddr_in()
@@ -1416,7 +1762,7 @@ struct AppBehaviorChecks {
         let bound = withUnsafePointer(to: &addr) { p in
             p.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
         }
-        guard bound == 0, listen(fd, 4) == 0 else {
+        guard bound == 0, !listenForConnections || listen(fd, 4) == 0 else {
             let error = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             close(fd)
             throw error

@@ -65,10 +65,15 @@ public enum EngineLocator {
             let backendText = backendResult.standardOutput + backendResult.standardError
             let quarkCapable = backendResult.status == 0 && backendText.localizedCaseInsensitiveContains("quark")
             let cmountResult = try ProcessRunner.run(executable: executable, arguments: ["cmount", "--help"])
-            let nfsmountResult = try ProcessRunner.run(executable: executable, arguments: ["nfsmount", "--help"])
-            let mountCommand: String? = cmountResult.status == 0
-                ? "cmount"
-                : (nfsmountResult.status == 0 ? "nfsmount" : nil)
+            let mountCommand: String?
+            if cmountResult.status == 0 {
+                // cmount is already the preferred usable command; a slow/broken
+                // fallback must not delay or invalidate a healthy installation.
+                mountCommand = "cmount"
+            } else {
+                let fallback = try ProcessRunner.run(executable: executable, arguments: ["nfsmount", "--help"])
+                mountCommand = fallback.status == 0 ? "nfsmount" : nil
+            }
 
             let firstVersionLine = versionResult.standardOutput
                 .split(whereSeparator: \.isNewline)
