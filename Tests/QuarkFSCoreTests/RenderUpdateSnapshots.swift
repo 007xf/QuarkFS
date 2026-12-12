@@ -5,9 +5,11 @@ import QuarkFSCore
 import SwiftUI
 
 private final class SnapshotCredentials: CredentialStoring, @unchecked Sendable {
+    let signedIn: Bool
+    init(signedIn: Bool = true) { self.signedIn = signedIn }
     func save(_ value: String) throws {}
-    func contains() throws -> Bool { true }
-    func load() throws -> String? { "snapshot-only-cookie" }
+    func contains() throws -> Bool { signedIn }
+    func load() throws -> String? { signedIn ? "snapshot-only-cookie" : nil }
     func delete() throws {}
 }
 
@@ -77,7 +79,7 @@ private final class SnapshotTransport: @unchecked Sendable {
 
 @main
 struct RenderUpdateSnapshots {
-    static let windowSize = NSSize(width: 780, height: 820)
+    static let windowSize = NSSize(width: 826, height: 546)
 
     @MainActor
     static func main() async throws {
@@ -116,7 +118,7 @@ struct RenderUpdateSnapshots {
             guard UpdateChecker.liveTransportConstructionCount == 0 && UpdateChecker.liveTransportCallCount == 0 else {
                 throw NSError(domain: "Snapshots", code: 3, userInfo: [NSLocalizedDescriptionKey: "live transport was used during README rendering"])
             }
-            print("PASS: rendered 6 README pictures to \(outputDir.path)")
+            print("PASS: rendered 6 README pictures and 7 layout checks to \(outputDir.path)")
             return
         }
         let multiLineNotes = [
@@ -135,7 +137,7 @@ struct RenderUpdateSnapshots {
         // 1. Before any check (automatic check enabled, never checked yet).
         try await withModel(root: root, name: "before-check", clockDate: fixedDate, transport: SnapshotTransport(mode: .release(tag: "v1.1.3", publishedAt: "2026-11-24T10:00:00Z", body: "")), initialAutoCheck: false) { model in
             model.settings.automaticUpdateCheck = true
-            try renderBothAppearances(model: model, name: "01-before-check", scrollToBottom: true, outputDir: outputDir)
+            try renderBothAppearances(model: model, name: "01-before-check", showUpdates: true, outputDir: outputDir)
         }
 
         // 2. Checking in progress.
@@ -146,7 +148,7 @@ struct RenderUpdateSnapshots {
             guard await waitUntil({ model.isCheckingForUpdates }) else {
                 throw NSError(domain: "Snapshots", code: 1, userInfo: [NSLocalizedDescriptionKey: "checking state did not start"])
             }
-            try renderBothAppearances(model: model, name: "02-checking", scrollToBottom: true, outputDir: outputDir)
+            try renderBothAppearances(model: model, name: "02-checking", showUpdates: true, outputDir: outputDir)
             holdTransport.releaseHold()
             await task.value
         }
@@ -156,16 +158,16 @@ struct RenderUpdateSnapshots {
         try await withModel(root: root, name: "up-to-date", clockDate: fixedDate, transport: upToDateTransport, initialAutoCheck: false) { model in
             model.settings.automaticUpdateCheck = true
             await model.checkForUpdatesManually()
-            try renderBothAppearances(model: model, name: "03-up-to-date", scrollToBottom: true, outputDir: outputDir)
+            try renderBothAppearances(model: model, name: "03-up-to-date", showUpdates: true, outputDir: outputDir)
         }
 
-        // 4. Newer version found manually (with notes) — both scrolled to update card and top-scrolled (showing no banner).
+        // 4. Newer version found manually (with notes) — both update page and overview (showing no banner).
         let newerTransport = SnapshotTransport(mode: .release(tag: "v1.2.0", publishedAt: "2026-11-24T10:00:00Z", body: multiLineNotes))
         try await withModel(root: root, name: "newer-manual", clockDate: fixedDate, transport: newerTransport, initialAutoCheck: false) { model in
             model.settings.automaticUpdateCheck = true
             await model.checkForUpdatesManually()
-            try renderBothAppearances(model: model, name: "04-newer-manual", scrollToBottom: true, outputDir: outputDir)
-            try renderBothAppearances(model: model, name: "04-newer-manual-top", scrollToBottom: false, outputDir: outputDir)
+            try renderBothAppearances(model: model, name: "04-newer-manual", showUpdates: true, outputDir: outputDir)
+            try renderBothAppearances(model: model, name: "04-newer-manual-top", showUpdates: false, outputDir: outputDir)
         }
 
         // 5. Automatic banner showing (at top of window).
@@ -174,22 +176,22 @@ struct RenderUpdateSnapshots {
             guard await waitUntil({ model.automaticUpdateBanner?.version == "1.2.0" }) else {
                 throw NSError(domain: "Snapshots", code: 2, userInfo: [NSLocalizedDescriptionKey: "automatic banner did not appear"])
             }
-            try renderBothAppearances(model: model, name: "05-automatic-banner", scrollToBottom: false, outputDir: outputDir)
+            try renderBothAppearances(model: model, name: "05-automatic-banner", showUpdates: false, outputDir: outputDir)
         }
 
-        // 6. Check failed (offline) — both scrolled to update card and top-scrolled.
+        // 6. Check failed (offline) — both update page and overview.
         let offlineTransport = SnapshotTransport(mode: .offline)
         try await withModel(root: root, name: "failed-offline", clockDate: fixedDate, transport: offlineTransport, initialAutoCheck: false) { model in
             model.settings.automaticUpdateCheck = true
             await model.checkForUpdatesManually()
-            try renderBothAppearances(model: model, name: "06-failed-offline", scrollToBottom: true, outputDir: outputDir)
-            try renderBothAppearances(model: model, name: "06-failed-offline-top", scrollToBottom: false, outputDir: outputDir)
+            try renderBothAppearances(model: model, name: "06-failed-offline", showUpdates: true, outputDir: outputDir)
+            try renderBothAppearances(model: model, name: "06-failed-offline-top", showUpdates: false, outputDir: outputDir)
         }
 
         // 7. Automatic check switch off.
         let offTransport = SnapshotTransport(mode: .release(tag: "v1.1.3", publishedAt: "2026-11-24T10:00:00Z", body: ""))
         try await withModel(root: root, name: "switch-off", clockDate: fixedDate, transport: offTransport, initialAutoCheck: false) { model in
-            try renderBothAppearances(model: model, name: "07-switch-off", scrollToBottom: true, outputDir: outputDir)
+            try renderBothAppearances(model: model, name: "07-switch-off", showUpdates: true, outputDir: outputDir)
         }
 
         // 8. Automatic banner coexisting with a warning banner.
@@ -200,7 +202,7 @@ struct RenderUpdateSnapshots {
             }
             model.cookieInput = ""
             await model.saveCookie()
-            try renderBothAppearances(model: model, name: "08-banner-and-warning", scrollToBottom: false, outputDir: outputDir)
+            try renderBothAppearances(model: model, name: "08-banner-and-warning", showUpdates: false, outputDir: outputDir)
         }
 
         // 9. Menu-bar glyph sheets (4 states: 10x enlargement, true-size 1x and 2x on light & dark bars).
@@ -225,7 +227,7 @@ struct RenderUpdateSnapshots {
         let suite = "QuarkFS.Snapshots.\(name).\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         let system = SystemServices(
-            mountTable: URL(fileURLWithPath: "/usr/bin/true"),
+            mountRead: { _, _ in .none },
             unmount: URL(fileURLWithPath: "/usr/bin/true"),
             macFUSEStatus: { (true, true) }
         )
@@ -260,12 +262,12 @@ struct RenderUpdateSnapshots {
     private static func renderBothAppearances(
         model: AppModel,
         name: String,
-        scrollToBottom: Bool,
+        showUpdates: Bool,
         outputDir: URL
     ) throws {
-        try renderSnapshot(model: model, dark: false, scrollToBottom: scrollToBottom,
+        try renderSnapshot(model: model, dark: false, showUpdates: showUpdates,
                            destination: outputDir.appendingPathComponent("\(name)-light.png"))
-        try renderSnapshot(model: model, dark: true, scrollToBottom: scrollToBottom,
+        try renderSnapshot(model: model, dark: true, showUpdates: showUpdates,
                            destination: outputDir.appendingPathComponent("\(name)-dark.png"))
     }
 
@@ -273,15 +275,17 @@ struct RenderUpdateSnapshots {
     private static func renderSnapshot(
         model: AppModel,
         dark: Bool,
-        scrollToBottom: Bool,
-        destination: URL
+        showUpdates: Bool,
+        destination: URL,
+        page: ContentView.Page? = nil,
+        windowSize: NSSize = Self.windowSize
     ) throws {
         let appearanceName: NSAppearance.Name = dark ? .darkAqua : .aqua
         guard let appearance = NSAppearance(named: appearanceName) else {
             throw NSError(domain: "Snapshots", code: 10, userInfo: [NSLocalizedDescriptionKey: "missing appearance"])
         }
 
-        let rootView = ContentView(model: model)
+        let rootView = ContentView(model: model, initialPage: page ?? (showUpdates ? .updates : .overview))
             .frame(width: windowSize.width, height: windowSize.height)
             .environment(\.colorScheme, dark ? .dark : .light)
 
@@ -301,15 +305,6 @@ struct RenderUpdateSnapshots {
         window.layoutIfNeeded()
         hosting.layoutSubtreeIfNeeded()
         RunLoop.main.run(until: Date().addingTimeInterval(0.15))
-
-        if let scrollView = findOuterScrollView(in: hosting), let document = scrollView.documentView {
-            let maxY = max(0, document.frame.height - scrollView.contentView.bounds.height)
-            let targetY: CGFloat = scrollToBottom ? maxY : 0
-            scrollView.contentView.scroll(to: NSPoint(x: 0, y: targetY))
-            scrollView.reflectScrolledClipView(scrollView.contentView)
-            hosting.layoutSubtreeIfNeeded()
-            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
-        }
 
         let scale = 2
         guard let rep = NSBitmapImageRep(
@@ -347,11 +342,11 @@ struct RenderUpdateSnapshots {
     ) async throws {
         // Fake /sbin/mount script reporting /Users/you/Quark as an active macFUSE Quark mount.
         let fakeMountTable = root.appendingPathComponent("readme-mount-table.zsh")
-        let mountScript = "#!/bin/zsh\nprint -r -- 'quark{fixture}: on /Users/you/Quark (macfuse, nodev, nosuid, read-only)'\n"
+        let mountScript = "#!/bin/zsh\nprint -r -- 'fixture on / (apfs, local)'\nprint -r -- 'quark{fixture}: on /Users/you/Quark (macfuse, nodev, nosuid, read-only)'\n"
         try mountScript.write(to: fakeMountTable, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeMountTable.path)
 
-        // 1 & 2. Main window (light & dark), scrolled to the top, in a normal mounted + Infuse-ready state.
+        // 1 & 2. Main window (light & dark), in a normal mounted + Infuse-ready state.
         do {
             let paths = AppPaths(baseDirectory: root.appendingPathComponent("Support-readme-window", isDirectory: true))
             let suite = "QuarkFS.ReadmeWindow.\(UUID().uuidString)"
@@ -392,8 +387,6 @@ struct RenderUpdateSnapshots {
                     "09:15:03  Infuse 本机连接已通过目录读取检查"
                 ]
             )
-            await model.checkForUpdatesManually()
-
             guard model.status == .mounted,
                   model.hasActiveMount,
                   model.infuseBridgeRunning,
@@ -403,10 +396,65 @@ struct RenderUpdateSnapshots {
                 throw NSError(domain: "Snapshots", code: 30, userInfo: [NSLocalizedDescriptionKey: "README window fixture did not reach clean mounted state"])
             }
 
-            try renderSnapshot(model: model, dark: false, scrollToBottom: false,
+            try renderSnapshot(model: model, dark: false, showUpdates: false,
                                destination: outputDir.appendingPathComponent("window-light.png"))
-            try renderSnapshot(model: model, dark: true, scrollToBottom: false,
+            try renderSnapshot(model: model, dark: true, showUpdates: false,
                                destination: outputDir.appendingPathComponent("window-dark.png"))
+            let compact = NSSize(width: 700, height: 480)
+            for (page, file) in [(ContentView.Page.cache, "cache"), (.components, "components"), (.activity, "activity")] {
+                try renderSnapshot(model: model, dark: false, showUpdates: false,
+                                   destination: outputDir.appendingPathComponent("compact-\(file).png"),
+                                   page: page, windowSize: compact)
+            }
+            model.settings.mountPath = "/Users/you/" + String(repeating: "测试目录/", count: 48) + "Quark"
+            await model.applyInfusePort("invalid")
+            guard model.infuseBridgeRunning, model.settings.infusePort == 8686 else {
+                throw NSError(domain: "Snapshots", code: 33, userInfo: [NSLocalizedDescriptionKey: "invalid draft changed the active endpoint"])
+            }
+            try renderSnapshot(model: model, dark: true, showUpdates: false,
+                               destination: outputDir.appendingPathComponent("compact-long-path-port-error.png"),
+                               windowSize: compact)
+            model.requestUpdateCardFocus()
+            try renderSnapshot(model: model, dark: true, showUpdates: false,
+                               destination: outputDir.appendingPathComponent("compact-focus-update.png"),
+                               windowSize: compact)
+            guard !model.pendingUpdateCardFocus else {
+                throw NSError(domain: "Snapshots", code: 34, userInfo: [NSLocalizedDescriptionKey: "menu update request was not consumed"])
+            }
+        }
+
+        // The signed-out route must not attempt to use the user's Keychain,
+        // mount table, normal settings or a live WebDAV listener.
+        do {
+            let suite = "QuarkFS.ReadmeSetup.\(UUID().uuidString)"
+            let defaults = UserDefaults(suiteName: suite)!
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let system = SystemServices(
+                mountRead: { _, _ in .none },
+                unmount: URL(fileURLWithPath: "/usr/bin/true"),
+                macFUSEStatus: { (false, false) }
+            )
+            let model = AppModel(
+                credentialStore: SnapshotCredentials(signedIn: false), defaults: defaults,
+                paths: AppPaths(baseDirectory: root.appendingPathComponent("Support-readme-setup")),
+                system: system, runningVersion: "2.0.0",
+                updateClock: { clockDate }, openURL: { _ in },
+                updateTransport: SnapshotTransport(mode: .offline).makeTransport()
+            )
+            model.settings.automaticUpdateCheck = false
+            model.settings.infusePort = try freePort()
+            model.settings.mountPath = root.appendingPathComponent("example-disk").path
+            await model.bootstrap()
+            guard model.preflight.needsSetup, !model.preflight.hasCredential,
+                  !model.infuseBridgeActive, !model.hasActiveMount else {
+                throw NSError(domain: "Snapshots", code: 35, userInfo: [NSLocalizedDescriptionKey: "unexpected signed-out startup"])
+            }
+            try renderSnapshot(model: model, dark: false, showUpdates: false,
+                               destination: outputDir.appendingPathComponent("signed-out.png"))
+            try renderSnapshot(model: model, dark: true, showUpdates: false,
+                               destination: outputDir.appendingPathComponent("signed-out-components.png"),
+                               page: .components, windowSize: NSSize(width: 700, height: 480))
+            _ = await model.shutdownNow()
         }
 
         // 3 & 4. Update card cropped tightly with window-background margin (light & dark), showing newer release found.
@@ -417,11 +465,11 @@ struct RenderUpdateSnapshots {
             defer { defaults.removePersistentDomain(forName: suite) }
 
             let notes = [
-                "- 改进读取错误提示，服务拒绝时说明原因",
-                "- 新增版本更新检查：默认每 24 小时检查一次，仅提示并打开官方发行页面",
-                "- 更换菜单栏单色模板图标，以形状区分未挂载、挂载中、已挂载和需要处理状态"
+                "• 连接概览分别显示 Finder 和本机 WebDAV 的状态。",
+                "• 挂载检查改在后台进行，等待时仍能操作窗口。",
+                "• 更早检测本机服务，验证进程和目录后再报告就绪。"
             ].joined(separator: "\n")
-            let transport = SnapshotTransport(mode: .release(tag: "v1.2.0", publishedAt: "2026-11-24T10:00:00Z", body: notes))
+            let transport = SnapshotTransport(mode: .release(tag: "v2.0.0", publishedAt: "2026-12-12T00:00:00Z", body: notes))
             let system = SystemServices(
                 mountTable: fakeMountTable,
                 unmount: URL(fileURLWithPath: "/usr/bin/true"),
@@ -432,8 +480,8 @@ struct RenderUpdateSnapshots {
                 defaults: defaults,
                 paths: paths,
                 system: system,
-                runningVersion: "1.1.3",
-                updateClock: { clockDate },
+                runningVersion: "1.3.0",
+                updateClock: { Date(timeIntervalSince1970: 1_797_038_400) },
                 openURL: { _ in },
                 updateTransport: transport.makeTransport()
             )
@@ -443,8 +491,8 @@ struct RenderUpdateSnapshots {
             await model.bootstrapReadmeFixture(cacheBytes: 0, logs: [])
             await model.checkForUpdatesManually()
 
-            guard model.availableUpdate?.version == "1.2.0" else {
-                throw NSError(domain: "Snapshots", code: 31, userInfo: [NSLocalizedDescriptionKey: "README update card fixture did not find v1.2.0"])
+            guard model.availableUpdate?.version == "2.0.0" else {
+                throw NSError(domain: "Snapshots", code: 31, userInfo: [NSLocalizedDescriptionKey: "README update card fixture did not find v2.0.0"])
             }
 
             let cardView = ContentView(model: model)
@@ -487,6 +535,7 @@ struct RenderUpdateSnapshots {
         let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)!
         let themedView = view
             .frame(width: width)
+            .background(Color(nsColor: .windowBackgroundColor))
             .environment(\.colorScheme, dark ? .dark : .light)
         let hosting = NSHostingView(rootView: themedView)
         hosting.appearance = appearance
@@ -604,19 +653,6 @@ struct RenderUpdateSnapshots {
             throw NSError(domain: "Snapshots", code: 21, userInfo: [NSLocalizedDescriptionKey: "failed to encode glyph PNG"])
         }
         try png.write(to: destination, options: .atomic)
-    }
-
-    @MainActor
-    private static func findOuterScrollView(in view: NSView) -> NSScrollView? {
-        if let scroll = view as? NSScrollView {
-            return scroll
-        }
-        for child in view.subviews {
-            if let found = findOuterScrollView(in: child) {
-                return found
-            }
-        }
-        return nil
     }
 
     @MainActor

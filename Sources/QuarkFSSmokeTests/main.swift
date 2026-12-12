@@ -492,6 +492,8 @@ check(decodedDisabledAuto.automaticUpdateCheck == false, "关闭自动检查更�
 enum VersionOrder { case less, equal, greater }
 let versionTable: [(String, VersionOrder, String)] = [
     ("v1.1.3", .equal, "1.1.3"),
+    ("1.3.0+build.9", .less, "v2.0.0+build.1"),
+    ("2.0.0+build.1", .equal, "v2.0.0"),
     ("v1.1.3", .less, "1.2.0"),
     ("1.1.3", .less, "v1.2.0"),
     ("1.2", .equal, "1.2.0"),

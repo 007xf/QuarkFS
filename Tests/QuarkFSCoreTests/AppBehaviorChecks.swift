@@ -74,6 +74,7 @@ private struct FakeSystem {
         try """
         #!/bin/zsh
         [[ -e '\(unreadableMarker.path)' ]] && { print -u2 'mount: cannot read the mount table'; exit 1 }
+        print -r -- 'fixture on / (apfs, local)'
         [[ -f '\(table.path)' ]] && cat '\(table.path)'
         exit 0
         """.write(to: mountTool, atomically: true, encoding: .utf8)
@@ -102,6 +103,30 @@ private struct FakeSystem {
 
     func set(_ marker: URL, _ enabled: Bool) throws {
         if enabled { try Data().write(to: marker) } else { try? FileManager.default.removeItem(at: marker) }
+    }
+}
+
+/// Synchronous and deliberately non-cooperative, like a slow system tool.
+private final class MountReads: @unchecked Sendable {
+    private let lock = NSLock()
+    private let steps: [(MountPresence, TimeInterval)]
+    private var timeouts: [TimeInterval] = []
+    private var active = 0
+    private var unsafe = false
+    init(_ steps: [(MountPresence, TimeInterval)]) { self.steps = steps }
+    var count: Int { lock.withLock { timeouts.count } }
+    var serializedOffMain: Bool { lock.withLock { !unsafe } }
+    var lastTimeout: TimeInterval { lock.withLock { timeouts.last ?? 0 } }
+    func read(_ path: String, _ timeout: TimeInterval) -> MountPresence {
+        let (presence, delay) = lock.withLock { () -> (MountPresence, TimeInterval) in
+            active += 1
+            timeouts.append(timeout)
+            unsafe = unsafe || active > 1 || Thread.isMainThread || !path.hasPrefix("/")
+            return timeouts.count <= steps.count ? steps[timeouts.count - 1] : (.none, 0)
+        }
+        defer { lock.withLock { active -= 1 } }
+        if delay > 0 { Thread.sleep(forTimeInterval: delay) }
+        return presence
     }
 }
 
@@ -213,6 +238,18 @@ struct AppBehaviorChecks {
         defer { try? FileManager.default.removeItem(at: root) }
         let suite = "QuarkFS.Tests.\(UUID().uuidString)"
         let mode = CommandLine.arguments.dropFirst()
+        if mode.elementsEqual(["--mount-deadline"]) {
+            do { try await checkMountTransactions(root: root, suite: suite + ".deadline", realtime: true) }
+            catch { FileHandle.standardError.write(Data("FAIL: \(error.localizedDescription)\n".utf8)); exit(1) }
+            return
+        }
+        if mode.isEmpty || mode.elementsEqual(["--mount-only"]) {
+            do {
+                try await checkMountResponsiveness(root: root, suite: suite + ".mount")
+                try await checkMountTransactions(root: root, suite: suite + ".transactions")
+            } catch { FileHandle.standardError.write(Data("FAIL: \(error.localizedDescription)\n".utf8)); exit(1) }
+            if !mode.isEmpty { return }
+        }
         if mode.elementsEqual(["--login-only"]) {
             do {
                 try await checkLoginDuringOtherWork(root: root, suite: suite)
@@ -1682,6 +1719,238 @@ struct AppBehaviorChecks {
         try require(wakeStub.callCount == 2 && wakeModel.availableUpdate?.version == "1.5.0",
                     "offline automatic failure retries at the next hourly tick instead of waiting 24h")
         _ = await wakeModel.shutdownNow()
+    }
+
+    /// Exercise the real ProcessRunner path without touching a mounted filesystem.
+    @MainActor static func checkMountResponsiveness(root: URL, suite: String) async throws {
+        let paths = AppPaths(baseDirectory: root.appendingPathComponent("ProbeSupport"))
+        try paths.prepare()
+        let fake = try FakeSystem(supportDirectory: paths.supportDirectory)
+        let calls = paths.supportDirectory.appendingPathComponent("probe-count")
+        try """
+        #!/bin/zsh
+        echo x >> '\(calls.path)'
+        sleep 0.22
+        echo 'fixture on / (apfs, local)'
+        cat '\(fake.table.path)'
+        """.write(to: fake.services.mountTable, atomically: false, encoding: .utf8)
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = AppModel(credentialStore: TestCredentials(), defaults: defaults, paths: paths,
+                             system: fake.services, updateTransport: StubUpdateTransport().makeTransport())
+        model.settings.mountPath = root.appendingPathComponent("Probe Mount").path
+        let heartbeat = Task { @MainActor in
+            var maxGap = 0.0
+            var last = DispatchTime.now().uptimeNanoseconds
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(10))
+                let now = DispatchTime.now().uptimeNanoseconds
+                maxGap = max(maxGap, Double(now - last) / 1e6)
+                last = now
+            }
+            return maxGap
+        }
+        await model.refreshPreflight()
+        heartbeat.cancel()
+        let gap = await heartbeat.value
+        let count = try String(contentsOf: calls).split(separator: "\n").count
+        let sample = paths.mountCacheDirectory.appendingPathComponent("keep")
+        try Data("fixture".utf8).write(to: sample)
+        try fake.addQuarkMount(at: model.settings.mountPath)
+        await model.clearCache()
+        let preserved = FileManager.default.fileExists(atPath: sample.path)
+        print("Mount preflight: \(count) command(s), max 10ms MainActor heartbeat gap \(gap)ms; cache preserved after external mount: \(preserved)")
+        try require(preserved && model.hasActiveMount, "a stale empty table must not authorize clearing a newly mounted cache")
+        try require(count == 1 && gap < 180, "slow preflight needs a single off-main mount lookup")
+    }
+
+    @MainActor private static func eventually(_ name: String, _ condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(6))
+        while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        try require(condition(), name)
+    }
+
+    @MainActor private static func checkMountTransactions(root: URL, suite: String, realtime: Bool = false) async throws {
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        func fixture(_ name: String, _ reads: MountReads? = nil, budget: Duration = .seconds(30)) throws -> (AppModel, FakeSystem) {
+            let paths = AppPaths(baseDirectory: root.appendingPathComponent(name + "-support"))
+            try paths.prepare()
+            let fake = try FakeSystem(supportDirectory: paths.supportDirectory)
+            var system = fake.services
+            if let reads { system.mountRead = { reads.read($0, $1) } }
+            system.confirmationBudget = budget
+            let model = AppModel(credentialStore: TestCredentials(), defaults: defaults, paths: paths,
+                                 system: system, openURL: { _ in
+                try? Data().write(to: paths.supportDirectory.appendingPathComponent("finder-opened"))
+            }, updateTransport: StubUpdateTransport().makeTransport())
+            model.settings.mountPath = root.appendingPathComponent(name + "-volume").path
+            return (model, fake)
+        }
+        if realtime {
+            let reads = MountReads([(.none, 0), (.none, 0), (.quark, 16), (.quark, 16)])
+            let (model, _) = try fixture("real-clock", reads)
+            try Data().write(to: model.paths.supportDirectory.appendingPathComponent("fake-mount-never-ready"))
+            await model.mount()
+            let start = ContinuousClock.now
+            while model.status == .mounting && start.duration(to: .now) < .seconds(35) {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            let elapsed = start.duration(to: .now)
+            let held = model.mountOperationInProgress && !model.hasActiveMount && model.status != .mounting
+            let count = reads.count
+            let finalBudget = reads.lastTimeout
+            let stopped = await model.shutdownNow()
+            try require(held && stopped && count == 4 && elapsed >= .seconds(29.9) && elapsed < .seconds(30.5),
+                        "two non-cooperative 16s reads cannot extend the 30s confirmation or open Finder")
+            print("PASS: budget 30s, elapsed \(elapsed), final worker budget \(finalBudget)s, engine held until explicit shutdown")
+            return
+        }
+
+        let empty = MountTableProbe(tool: URL(fileURLWithPath: "/usr/bin/true"))
+        try require(await empty.presence(at: root.path) == .unknown, "empty successful output is not an empty table")
+        let serial = MountReads([(.quark, 0.45), (.conflict, 0)])
+        let probe = MountTableProbe(tool: URL(fileURLWithPath: "/usr/bin/true"), read: { serial.read($0, $1) })
+        let slow = Task { await probe.presence(at: root.path) }
+        try await eventually("probe active") { serial.count == 1 }
+        let start = ContinuousClock.now
+        let queued = await probe.presence(at: root.path, until: start.advanced(by: .milliseconds(70)))
+        slow.cancel()
+        let cancelled = await slow.value
+        try require(queued == .unknown && cancelled == .unknown && start.duration(to: .now) < .milliseconds(300),
+                    "queue time and cancellation must not wait for command teardown")
+        try require(await probe.presence(at: root.path) == .conflict && serial.count == 2 && serial.serializedOffMain,
+                    "expired queued probe is skipped; a late positive cannot answer the next request")
+        print("PASS: malformed table, serialized reads, queued deadline, cancellation and late results")
+
+        let reads = MountReads([(.quark, 0.35), (.none, 0.25), (.quark, 0.55)])
+        let (changing, _) = try fixture("changing", reads)
+        let oldPath = changing.settings.mountPath
+        let stale = Task { await changing.refreshPreflight() }
+        try await eventually("old query started") { reads.count == 1 }
+        changing.settings.mountPath = root.appendingPathComponent("changed").path
+        changing.settings.mountPath = oldPath
+        let latest = Task { await changing.refreshPreflight() }
+        try await eventually("new query started") { reads.count == 2 }
+        await changing.refreshPreflight()
+        await stale.value
+        await latest.value
+        try require(reads.count == 2 && reads.serializedOffMain && changing.status == .notMounted && !changing.isChecking,
+                    "A-B-A discards old positive, overlapping same-generation requests share one lookup")
+        let ignored = Task { await changing.refreshPreflight() }
+        try await eventually("cancelled query started") { reads.count == 3 }
+        let cancelledAt = ContinuousClock.now
+        ignored.cancel()
+        await ignored.value
+        try require(!changing.hasActiveMount && !changing.isChecking && cancelledAt.duration(to: .now) < .milliseconds(300), "a cancelled preflight cannot publish success")
+        print("PASS: path-generation ABA, same-scope coalescing and cancelled preflight")
+
+        for quit in [false, true] {
+            let delayed = MountReads([(.none, 0), (.none, 0), (.quark, 0.85)])
+            let (model, _) = try fixture(quit ? "quit" : "deadline", delayed, budget: .milliseconds(500))
+            let support = model.paths.supportDirectory
+            try Data().write(to: support.appendingPathComponent("fake-mount-never-ready"))
+            let sample = model.paths.mountCacheDirectory.appendingPathComponent("stay")
+            try Data().write(to: sample)
+            await model.mount()
+            let began = ContinuousClock.now
+            try await eventually("confirmation started") { delayed.count == 3 }
+            if !quit {
+                try await eventually("confirmation reports uncertainty") {
+                    if case .failed(let message) = model.status { return message.contains("已保留") }
+                    return false
+                }
+                let elapsed = began.duration(to: .now)
+                try require(elapsed > .milliseconds(400) && elapsed < .milliseconds(750) &&
+                            delayed.lastTimeout > 0 && delayed.lastTimeout <= 0.26,
+                            "confirmation includes command time and only passes the remaining budget")
+                try require(model.mountOperationInProgress && FileManager.default.fileExists(atPath: sample.path),
+                            "a slow positive is not authority to stop the engine or clear the cache")
+                print("Mount confirmation: 500ms budget, 850ms read, elapsed \(elapsed), passed \(delayed.lastTimeout)s")
+            }
+            try require(await model.shutdownNow(), "owned fixture can quit while confirmation unwinds")
+            try require(!FileManager.default.fileExists(atPath: support.appendingPathComponent("finder-opened").path)
+                        && model.status == .notMounted && !model.hasActiveMount && !model.isBusy,
+                        "late confirmation during quit cannot publish or open Finder")
+        }
+        print("PASS: confirmation budget includes slow reads, shutdown during confirmation, stale Finder suppression")
+
+        // A table entry reported by another process never conveys cache ownership.
+        let (adopted, ext) = try fixture("adopted")
+        let externalSample = adopted.paths.mountCacheDirectory.appendingPathComponent("adopted")
+        try Data().write(to: externalSample)
+        try ext.addQuarkMount(at: adopted.settings.mountPath)
+        await adopted.refreshPreflight()
+        adopted.unmount()
+        try await eventually("adopted mount released") { !adopted.isBusy && adopted.status == .notMounted }
+        try require(FileManager.default.fileExists(atPath: externalSample.path), "adopted mount does not own a cache lease")
+
+        for (name, observed) in [("cleared", MountPresence.none), ("replaced", .none), ("link", .none),
+                                 ("reappeared", .quark), ("unknown", .unknown), ("foreign", .conflict)] {
+            let script = MountReads([(.none, 0), (.none, 0), (.quark, 0), (.none, 0), (observed, 0.4)])
+            let (model, fake) = try fixture(name, script)
+            let fm = FileManager.default
+            let cache = model.paths.mountCacheDirectory
+            let original = cache.appendingPathComponent("owned")
+            let other = model.paths.infuseCacheDirectory.appendingPathComponent("other")
+            try Data().write(to: original)
+            try Data().write(to: other)
+            await model.mount()
+            try await eventually("fixture volume ready: \(name)") {
+                model.status == .mounted && ((try? Data(contentsOf: fake.table).count) ?? 0) > 0
+            }
+            try Data().write(to: fake.table) // Engine detects external release and exits by itself.
+            try await eventually("final cleanup check: \(name)") { script.count == 5 }
+            let previous = model.paths.cacheDirectory.appendingPathComponent("previous")
+            if name == "replaced" || name == "link" {
+                try fm.moveItem(at: cache, to: previous)
+                if name == "link" {
+                    try fm.createSymbolicLink(at: cache, withDestinationURL: model.paths.infuseCacheDirectory)
+                } else {
+                    try fm.createDirectory(at: cache, withIntermediateDirectories: false)
+                }
+                try Data().write(to: cache.appendingPathComponent("new"))
+            }
+            try require(model.isBusy && !model.canClearCache && !model.canEditMountPath, "exclusive cleanup gate: \(name)")
+            await model.mount()
+            model.unmount()
+            await model.clearCache()
+            await model.refreshPreflight()
+            try require(!(await model.shutdownNow()) && script.count == 5, "restart, cleanup, refresh and quit cannot steal exit: \(name)")
+            try await eventually("exit cleanup finished: \(name)") { !model.isBusy && !model.mountOperationInProgress }
+            try require(fm.fileExists(atPath: other.path), "mount cleanup preserves the other channel")
+            if name == "replaced" || name == "link" {
+                try require(fm.fileExists(atPath: cache.appendingPathComponent("new").path)
+                            && fm.fileExists(atPath: previous.appendingPathComponent("owned").path)
+                            && model.logs.contains(where: { $0.contains("无法清理挂载缓存") }),
+                            "a different directory or symlink at the same name is not our lease")
+                try require(await model.shutdownNow() && fm.fileExists(atPath: cache.appendingPathComponent("new").path),
+                            "a later quit cannot indirectly remove the refused replacement")
+            } else {
+                try require(fm.fileExists(atPath: original.path) == (name != "cleared"),
+                            "only verified absence lets the old owner clean its directory: \(name)")
+            }
+            if observed == .unknown { try require(!model.canClearCache, "unreadable state remains protected") }
+            if observed == .quark { try require(model.hasActiveMount, "a new mount blocks cleanup and remains visible") }
+        }
+        print("PASS: external release, no-owner adoption, fresh-before-clear, exclusive restart/quit, same-path replacement and symlink containment")
+
+        for collide in [false, true] {
+            let script = MountReads(Array(repeating: (MountPresence.none, 0), count: 5) + [(.none, collide ? 1.2 : 0)])
+            let (model, _) = try fixture(collide ? "collision" : "busy", script)
+            let support = model.paths.supportDirectory
+            try Data().write(to: support.appendingPathComponent("fake-mount-busy"))
+            await model.mount()
+            try await eventually("busy retry scheduled") { model.logs.contains { $0.contains("稍候自动重试一次") } }
+            if collide { await model.refreshPreflight() }
+            try await eventually("busy retry bounded") {
+                if case .failed = model.status { return !model.mountOperationInProgress && !model.isBusy }
+                return false
+            }
+            let count = try String(contentsOf: support.appendingPathComponent("fake-busy-attempts"))
+            try require(count == (collide ? "1" : "2"), "busy retry must be single and cannot race a manual refresh")
+        }
+        print("PASS: persistent EBUSY retries at most once and overlapping manual refresh suspends retry")
     }
 
     @MainActor static func waitUntil(_ condition: () -> Bool) async -> Bool {

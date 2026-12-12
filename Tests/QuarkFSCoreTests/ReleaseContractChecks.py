@@ -3,6 +3,7 @@ import plistlib
 import re
 import sys
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -12,6 +13,20 @@ def require(ok, reason):
         raise SystemExit(reason)
 
 
+def check_readme_links(root, overview):
+    # Check relative Markdown targets and the light/dark image paths offline.
+    root = root.resolve()
+    for name in ("README.md", "README.zh-CN.md", overview):
+        text = (root / name).read_text(encoding="utf-8")
+        for link, image in re.findall(r'\]\(([^)\s]+)\)|\bsrc(?:set)?="([^"]+)"', text):
+            ref = urlsplit(link or image)
+            if ref.scheme or ref.netloc or not ref.path:
+                continue
+            target = (root / unquote(ref.path)).resolve()
+            require(root in target.parents and target.is_file(), f"broken local link: {name} -> {ref.path}")
+
+
+check_readme_links(REPO, "01 项目说明.md")
 with (REPO / "Resources/Info.plist").open("rb") as f:
     expected = plistlib.load(f)
 version = expected["CFBundleShortVersionString"]
@@ -34,9 +49,16 @@ if len(sys.argv) > 1:
         require(plistlib.load(f) == expected, "packaged plist differs from release source")
     for f in ["MacOS/QuarkFS", "Resources/Engine/rclone", "Resources/Documentation/rclone-COPYING"]:
         require((app / "Contents" / f).is_file(), f"missing component: {f}")
+    docs = app / "Contents/Resources/Documentation"
+    check_readme_links(docs, "PROJECT_OVERVIEW.md")
     for src, packaged in [("README.md", "README.md"), ("README.zh-CN.md", "README.zh-CN.md"),
+                          ("01 项目说明.md", "PROJECT_OVERVIEW.md"), ("04 免责声明.md", "DISCLAIMER.md"),
                           ("05 更新记录.md", "CHANGELOG.md"), ("Resources/ThirdParty/rclone-COPYING", "rclone-COPYING")]:
-        require((REPO / src).read_bytes() == (app / "Contents/Resources/Documentation" / packaged).read_bytes(),
+        content = (REPO / src).read_bytes()
+        if packaged in ("README.md", "README.zh-CN.md", "PROJECT_OVERVIEW.md"):
+            content = content.replace("(04%20免责声明.md)".encode(), b"(DISCLAIMER.md)")
+            content = content.replace("(05%20更新记录.md)".encode(), b"(CHANGELOG.md)")
+        require(content == (docs / packaged).read_bytes(),
                 f"packaged documentation mismatch: {packaged}")
 print(f"PASS: QuarkFS {version} build {build}, identity/architecture and release notes agree" +
       (" (extracted bundle verified)" if len(sys.argv) == 2 else ""))

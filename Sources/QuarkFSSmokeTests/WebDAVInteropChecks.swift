@@ -73,6 +73,7 @@ func runWebDAVInteropChecks() async throws {
         checks += 1; if !value { failures += 1 }
         print("\(value ? "PASS" : "FAIL"): \(label)")
     }
+    await runReadinessChecks(verify)
     let root = DAVFixture.response("/")
     let child = DAVFixture.response("/member")
     let denied = DAVFixture.response("/", status: 403)
@@ -211,6 +212,111 @@ func runWebDAVInteropChecks() async throws {
            && EngineIssue.classify("backend: code=31001") == .loginExpired, "exact provider refusals keep their existing distinct diagnoses")
 
 
+    reportInteropChecks(checks, failures: failures)
+}
+
+private func reportInteropChecks(_ checks: Int, failures: Int) {
     print("RESULT: \(checks - failures)/\(checks) passed; \(failures) failed")
     if failures != 0 { exit(1) }
+}
+
+@MainActor private func runReadinessChecks(_ verify: (Bool, String) -> Void) async {
+    // Virtual time keeps the complete 10 s / 22 s timeout paths deterministic.
+    let start = ContinuousClock().now
+    var now = start
+    var probes = 0, checks = 0
+    var waits: [Duration] = []
+    var current = true
+    func run(
+        owns: (Int) -> Bool,
+        check: (Int) -> WebDAVHealth = { _ in .ready },
+        onSleep: () throws -> Void = {}
+    ) async -> WebDAVReadiness {
+        now = start; probes = 0; checks = 0; waits = []; current = true
+        return await WebDAVReadiness.wait(
+            isCurrent: { current },
+            ownsListener: { probes += 1; return owns(probes) },
+            check: { _ in checks += 1; return check(checks) },
+            now: { now },
+            sleep: { delay in
+                waits.append(delay)
+                try onSleep()
+                now = now.advanced(by: delay)
+            }
+        )
+    }
+
+    var result = await run(owns: { _ in true })
+    verify(result == .ready && probes == 2 && checks == 1 && waits.isEmpty,
+           "ready immediately: one authenticated probe bracketed by two owner checks")
+    result = await run(owns: { $0 >= 2 })
+    verify(result == .ready && probes == 3 && checks == 1 && waits == [.milliseconds(20)],
+           "only a local ownership check moves forward to 20 ms")
+    result = await run(owns: { $0 >= 7 })
+    verify(result == .ready && checks == 1 && waits == [20, 30, 60, 120, 150, 150].map { .milliseconds($0) },
+           "a slow listener returns to the normal polling cadence without early HTTP")
+    result = await run(owns: { _ in false })
+    verify(result == .bindTimeout && checks == 0 && now == start.advanced(by: .seconds(10)) && probes <= 70,
+           "a missing listener exhausts only the monotonic bind budget and gets no credential")
+    result = await run(owns: { _ in now = now.advanced(by: .seconds(10)); return true })
+    verify(result == .bindTimeout && checks == 0, "a late owner result cannot authorize an overdue request")
+    result = await run(owns: { _ in true }, check: { $0 == 1 ? .waiting : .ready })
+    verify(result == .ready && checks == 2 && probes == 4 && waits == [.milliseconds(150)],
+           "a transport retry is reauthenticated only after the original full interval and fresh ownership")
+    result = await run(owns: { _ in true }, check: { _ in .waiting })
+    verify(result == .healthTimeout && checks == 147 && now == start.advanced(by: .seconds(22)),
+           "immediate transport failures neither spin nor renew the health budget")
+    result = await run(owns: { _ in now >= start.advanced(by: .seconds(9)) },
+                       check: { _ in now = now.advanced(by: .seconds(21)); return .ready })
+    verify(result == .ready && checks == 1, "a late bind still gets a separate health budget")
+    result = await run(owns: { _ in true }, check: { _ in now = now.advanced(by: .seconds(22)); return .ready })
+    verify(result == .healthTimeout && checks == 1, "a late directory response never marks the bridge ready")
+    result = await run(owns: { n in if n == 2 { now = now.advanced(by: .seconds(22)) }; return true })
+    verify(result == .healthTimeout && checks == 1, "the final owner check is inside the health budget")
+
+    for status in [401, 403, 429, 502, 503, 504] {
+        let failure = WebDAVHealth.evaluate(status: status, data: Data())
+        result = await run(owns: { _ in true }, check: { _ in failure })
+        if case .failed(let reason) = failure {
+            verify(result == .failed(reason) && probes == 2 && checks == 1 && waits.isEmpty,
+                   "HTTP \(status) is terminal, with its original diagnosis and no replay")
+        } else { verify(false, "HTTP \(status) must fail") }
+    }
+    for outcome in [WebDAVHealth.ready, .failed("denied")] {
+        result = await run(owns: { $0 != 2 }, check: { _ in outcome })
+        if case .failed = result {
+            verify(checks == 1 && waits.isEmpty, "listener replacement invalidates \(outcome) without replay")
+        } else { verify(false, "lost post-check ownership must fail closed") }
+    }
+    result = await run(owns: { _ in current = false; return true })
+    verify(result == .cancelled && checks == 0, "replacement during process inspection receives no authorization")
+    result = await run(owns: { _ in true }, check: { _ in current = false; return .ready })
+    verify(result == .cancelled && checks == 1, "stale process cannot publish a completed request")
+    result = await run(owns: { n in current = n != 2; return true })
+    verify(result == .cancelled && checks == 1, "replacement during post-check cannot publish readiness")
+    result = await run(owns: { _ in false }, onSleep: { throw CancellationError() })
+    verify(result == .cancelled && checks == 0 && probes == 1, "cancelled bind sleep stops polling")
+    let cancelled = await Task { @MainActor in
+        await run(owns: { _ in true }, check: { _ in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return .ready
+        })
+    }.value
+    verify(cancelled == .cancelled && checks == 1, "a cancelled request cannot publish success or retry")
+
+    let root = DAVFixture.response("/")
+    let pages = String(repeating: DAVFixture.response("/entry", directory: false), count: 10_000)
+    let large = DAVFixture.doc(root, pages)
+    for (data, valid) in [(Data(), false), (large, true), (Data(large.dropLast(5)), false),
+                         (DAVFixture.doc(root, pages, root), false)] {
+        result = await run(owns: { _ in true }, check: { _ in WebDAVHealth.evaluate(status: 207, data: data) })
+        let expected: Bool
+        switch result {
+        case .ready: expected = valid
+        case .failed: expected = !valid
+        default: expected = false
+        }
+        verify(checks == 1 && expected && waits.isEmpty,
+               "complete DAV document required, even with 10,000 entries; bytes=\(data.count), valid=\(valid)")
+    }
 }

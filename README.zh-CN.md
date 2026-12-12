@@ -2,93 +2,54 @@
 
 [English](README.md) | 简体中文
 
-QuarkFS 是一个非官方的 macOS 菜单栏工具，把夸克网盘以只读方式提供给 Finder、Infuse 和其他支持本地文件的播放器。它包含两条互相独立的读取路径：
+在 Finder 里浏览夸克网盘，或让同一台 Mac 上的播放器通过 WebDAV 读取文件。QuarkFS 是非官方的**只读**菜单栏工具，支持 **macOS 14 及以上的 Apple Silicon Mac**。它不会向网盘上传、重命名或删除文件。
 
-```text
-Finder / 其他本地文件应用 ──► macFUSE 挂载 ──► QuarkFS 内置 rclone 引擎 ──► 夸克
-Infuse ───────────────────► 127.0.0.1:8686 只读 WebDAV ──► 同一个引擎 ──► 夸克
-```
+[下载 2.0.0](https://github.com/007xf/QuarkFS/releases/tag/v2.0.0) · [安装与登录](#最快开始) · [Infuse](#infuse-配置) · [Flayer](#flayer) · [常见问题](#常见问题)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/window-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="docs/images/window-light.png">
-  <img alt="QuarkFS 主窗口界面：Finder 本地磁盘已挂载在 /Users/you/Quark，Infuse 本机 WebDAV 连接在 127.0.0.1:8686 就绪" src="docs/images/window-light.png" width="780">
+  <img alt="QuarkFS 2.0.0 连接概览：Finder 已挂载至 /Users/you/Quark，本机 WebDAV 已在 127.0.0.1:8686 就绪" src="docs/images/window-light.png" width="826">
 </picture>
 
-_主窗口界面：Finder 本地磁盘已挂载，Infuse 本机连接就绪。_
+_连接概览。用示例数据在原生窗口中离屏渲染，未使用真实网盘账号。_
 
-第二条路径解决了 Infuse 不接受 macFUSE 本地目录作为媒体来源的问题。WebDAV 只绑定到本机回环地址，不对局域网开放，并要求本机生成的用户名和密码，其他用户、沙盒应用和网页无法匿名读取。QuarkFS 退出时会关闭桥接进程。异常退出后，再次打开 QuarkFS 时会根据上次的进程记录停止遗留的桥接进程。
+## 2.0.0（构建 1）的新内容
+
+- **两种连接分开看。** 在同一页打开或卸载 Finder 磁盘、启停本机 WebDAV。要改目录就展开“挂载设置”，要改端口就展开“连接设置”。
+- **常用操作放在侧栏。** 查看磁盘占用、切换缓存策略、管理账号。运行记录按时间从新到旧排列，可搜索最近的 120 条。菜单中的“检查更新…”直接打开更新页。
+- **检查挂载时，窗口不再等着系统命令返回。** 后台核对挂载表；如果结果不完整或目录被调换，宁可停止操作，也不会直接把目录当成空闲。
+- **启动本机 WebDAV 时少等一会儿。** 更早检查监听端口，仍要核实进程归属并成功读取根目录，才会显示连接就绪。这个改动不提高网盘下载速度。
+- **沿用 1.3.0 的引擎和连接设置。** 保留账号、端口、挂载目录、缓存偏好和快捷键。本版构建号从 1 开始，更新检查按发行版本号比较，1.3.0（构建 9）仍能识别 2.0.0 为新版。
+
+请只读取你有权访问的文件。本机连接就绪不代表网盘允许读取所有文件。遇到服务端限制时，QuarkFS 会显示原因，详见[大文件读取与限制](#大文件读取与限制)。
 
 > **安全公告：** 1.0.0 至 1.1.2 版本的本机 WebDAV 未开启身份认证，请升级至 1.1.3 或更高版本。详见 [GHSA-vv59-62m4-xmr6](https://github.com/007xf/QuarkFS/security/advisories/GHSA-vv59-62m4-xmr6)。
-
-## 1.3.0（构建 9）的新内容
-
-- 授权文件遇到临时断流时，每个内容分段最多额外请求两次。已读出部分数据时，只有原地址、强 ETag 和剩余字节范围都能核实时才续读；否则停止并提示重新打开。服务拒绝、登录失效或限流不触发这种重试。连续分段也核对版本，读取失败后不拼接旧文件的只读缓存。
-- 扫码成功后关闭弹窗不再中断新连接；保存前取消不会覆盖原账号。避免把影片文件名误当成登录失效或大小限制。
-- 无法确认 QuarkFS 已退出时，升级程序保留原应用并停止；发行 ZIP 只含应用，不带构建机元数据旁文件。
-- 停止或切换引擎后，不再把旧诊断显示成当前错误。一次到达的多行活动日志合并更新，保留最近 120 行。短命令的标准输出或错误输出单独超过 4 MiB 时明确报错，不把不完整文本当作系统状态；此限制不适用于媒体或缓存。
-- 登录和文件请求统一使用 QuarkFS 自身标识，保留原有账号凭据、缓存偏好、挂载目录和 WebDAV 端口。[大文件读取与限制](#大文件读取与限制)列出这项兼容性变化。
-- 就绪检查仍要验证完整 DAV XML 和所请求的根目录；遇到限流或临时服务故障会明确提示，不再误报为登录失败。
-- 本机进程记录可选字段 `maxConcurrentStreams: 1` 建议播放器一次只读一个文件流；旧记录没有该字段时也按单流处理。该值不代表上游吞吐能力，也不代替对进程、端口和认证的核验。
-
-## 1.2.2 的新内容
-
-- 首次生成或修复本机 WebDAV 凭据时，并发调用会取得同一份密码；临时读取失败不会擅自换密。凭据和引擎进程记录均以仅当前用户可读写的权限原子发布。
-- 引擎记录新增可选应用版本和监听端口，供播放器发现服务，不代替对进程和端口归属的验证。无法写出记录时会停掉刚启动的服务并说明原因，不再报告已就绪。
-- 启动时仍做目录读取检查，但只请求资源类型，不再取一整目录的大小、时间等无关属性；子目录成功不再掩盖根目录失败。引擎日志轮转后不再漏报新日志开头或拼接上一次的半行。
-- 传输引擎、缓存策略和上游限制均未变。这次减少的是启动检查的元数据量，不是网盘播放速度实测。
-
-## 1.2.1 的新内容
-
-- WebDAV 缩小向网盘请求的分段范围和内存缓冲。平衡和高性能模式的磁盘挂载也缩小内存缓冲，并将预读移到磁盘。这些改动旨在减少播放器跳播时需要等待读取的数据。在一个账号上实测过一次（高性能模式，本机 WebDAV）：在已打开的文件里向前跳约 96 MiB，1.2.0 在 75 秒内没有返回数据，1.2.1 在 1.2 到 1.7 秒后返回第一个字节；首次打开文件和跳到从未读过的位置所需的时间没有变化，网盘自身的限速也不受影响。其他模式和其他播放器尚未实测。
-- **默认模式启用短时缓存。** 零残留模式现在会短暂缓存 WebDAV 读取的视频数据，文件关闭约一分钟后清理，服务停止时清空。
-
-## 1.2.0 的新内容
-
-- 旧版对部分大文件的处理不同，升级前请看[当前读取限制](#大文件读取与限制)。
-- **版本更新检查。** QuarkFS 默认每 24 小时最多自动检查一次本仓库在 GitHub 上的公开发行信息，也可在主窗口“版本与更新”卡片、菜单栏或应用菜单中随时手动检查，并可随时关闭自动检查。发现新版本时仅提示并打开官方发行页面，不会自动下载或安装。
-
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/images/update-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="docs/images/update-light.png">
-    <img alt="版本与更新卡片：显示发现新版本 1.2.0、更新说明以及查看发行页面按钮" src="docs/images/update-light.png" width="780">
-  </picture>
-
-- **新菜单栏图标。** 菜单栏图标改为单色模板形状（云、水流、硬盘），通过四种不同形状区分未挂载、正在挂载 / 卸载、已挂载和需要处理状态，不依赖颜色。
-
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/images/menubar-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="docs/images/menubar-light.png">
-    <img alt="菜单栏图标四种状态示意图：未挂载、正在挂载 / 卸载、已挂载、需要处理" src="docs/images/menubar-light.png" width="780">
-  </picture>
-
-  _以上为放大绘制的四种菜单栏图标状态示意图，用于展示形状区别，并非真实 macOS 菜单栏截图。_
-
-## 现在能做什么
-
-- 菜单栏常驻入口，使用单色模板图标（云、水流、硬盘），以未挂载、挂载/卸载中、已挂载、需要处理四种不同形状呈现状态，不依赖颜色区分。
-- 只读 macFUSE 挂载，默认目录为 `~/Quark`。
-- 自动启动本机只读 WebDAV，默认 `http://127.0.0.1:8686`；支持独立启动/停止、自定义端口、复制连接信息及打开 Infuse。
-- 连接会先完成真实 WebDAV 目录检查，再显示“已就绪”；端口占用和登录失败会显示错误。播放时夸克拒绝下载（如代码 23018 下载大小限制）、登录失效或连续读取失败，会显示在连接区域、菜单栏和运行记录中。
-- 挂载目录支持选择器和显式应用，拒绝包含文件或覆盖应用数据的位置；输入过程不创建文件夹。
-- “首次设置”仅在组件或账号尚未就绪时显示；全部正常后自动隐藏，右上角“组件与账号”可随时展开查看或退出登录。
-- 扫码登录或粘贴 Cookie；登录信息只存储在 macOS 钥匙串，不写入仓库或普通明文配置。
-- “零残留 / 平衡 / 高性能”三档缓存策略，以及专用缓存清理。
-- 版本更新检查（仅提示，不自动下载或安装）：默认开启后每 24 小时最多自动检查一次本仓库的 GitHub 公开发行信息，也可在主窗口“版本与更新”卡片、菜单栏或应用菜单中随时手动检查。
-- 默认快捷键：`⌥⌘O` 显示窗口、`⌥⌘E` 挂载/卸载、`⌥⌘F` 打开 Finder、`⌥⌘R` 重新检查、`⌥⌘K` 清理缓存。
-- Bob 风格的快捷键录制页：点击组合框后直接按键，修饰键高亮；Esc 取消、Delete 清除、重复组合拒绝保存。
-- 应用和内置引擎均可生成 Apple Silicon（arm64）版本。
 
 ## 最快开始
 
 ### 直接使用发布包
 
-1. 使用 Apple Silicon（M 系列芯片）Mac，系统为 macOS 14 或更高版本。
-2. 如果需要 Finder 本地磁盘挂载，安装 [macFUSE](https://macfuse.github.io/)，按系统提示允许扩展并重启；只使用 Infuse 本机连接可以跳过。
-3. 从 [GitHub Releases](https://github.com/007xf/QuarkFS/releases/latest) 下载 `QuarkFS-macOS-arm64.zip`，解压后把 `QuarkFS.app` 拖入“应用程序”。
-4. 当前包为本地 ad-hoc 签名，尚未使用 Apple Developer ID 公证，第一次打开会被 Gatekeeper 拦截。macOS 15 及以后：先双击打开一次，再到“系统设置 → 隐私与安全性”底部点击“仍要打开”并确认（右键“打开”在 macOS 15 起不再能放行）；macOS 14：在 Finder 中右键 App，选择“打开”。
-5. 打开 QuarkFS，扫码登录夸克。Infuse 连接会自动启动；使用 Finder 时，待运行条件通过后点击“挂载 Quark”。
-6. 在 Infuse 中添加 WebDAV：服务器 `127.0.0.1`，端口 `8686`，路径 `/`，用户名 `quarkfs`，密码在 QuarkFS 中点“复制连接信息”获取。也可以只使用 Finder 中的 `~/Quark`。
+1. 从 [v2.0.0 发行页](https://github.com/007xf/QuarkFS/releases/tag/v2.0.0) 下载 `QuarkFS-2.0.0-macOS-arm64.zip` 和同名 `.sha256` 文件，在同一目录执行 `shasum -a 256 -c QuarkFS-2.0.0-macOS-arm64.zip.sha256`。校验不一致时不要安装。
+2. 如果是升级，先停止播放、在 QuarkFS 中卸载磁盘并**退出应用**。解压后将 `QuarkFS.app` 拖进“应用程序”，替换同名旧版。旧版只保留 ZIP，避免 Spotlight 出现多个入口。
+3. 本包为 **ad-hoc 签名，未使用 Apple Developer ID 签名或公证**。仅在确认来源可信、校验通过后操作：若首次打开被系统阻止，macOS 15 及以后可到“系统设置 → 隐私与安全性”查看是否有“仍要打开”；macOS 14 可在 Finder 中按住 Control 点按应用，选择“打开”。
+4. 在“连接概览”点“扫码登录”，用夸克 App 扫码并确认。其他登录方式在“组件与账号”。登录凭据保存在 macOS 钥匙串中，请勿分享 Cookie 或复制出的连接信息。
+5. 按需要选择下列一种或两种方式。使用期间保持 QuarkFS 运行。
+
+| 使用方式 | 操作 |
+| --- | --- |
+| Finder 或读取本地文件的播放器 | 安装 [macFUSE](https://macfuse.github.io/)，按系统提示批准扩展并重启。在“组件与账号”重新检查，然后点“连接概览 → 挂载 Quark → 在 Finder 中打开”。默认目录为 `~/Quark`。要修改目录，先卸载，在“挂载设置”中选择空目录，或手动输入后点“应用”。 |
+| 同一台 Mac 上的 Infuse、Flayer 或 WebDAV 播放器 | **无需 macFUSE。** 登录后自动启动 WebDAV，等“Infuse 本机连接”显示“已就绪”。若曾停止，点“启动连接”。停止这条连接不会卸载 Finder 磁盘。 |
+
+两条路径都使用内置 rclone 引擎。WebDAV 只监听本机回环地址，需要用户名和密码，不向局域网开放。若应用异常退出，下次启动时会先核对本机进程记录，再清理遗留的连接进程。详见[架构与验证](docs/architecture.md)。
+
+### 菜单栏与快捷键
+
+菜单栏图标以形状区分挂载状态和读取问题；菜单另列出本机 WebDAV 状态。点侧栏的“自定义快捷键”即可录制新组合，Esc 取消、Delete 清除。快捷键仅在 QuarkFS 激活时生效：`⌥⌘O` 显示窗口，`⌥⌘E` 挂载或卸载，`⌥⌘F` 打开 Finder，`⌥⌘R` 重新检查，`⌥⌘K` 清理缓存。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/menubar-dark.png">
+  <img alt="菜单栏图标放大示意：未挂载、处理中、已挂载、需要处理" src="docs/images/menubar-light.png" width="660">
+</picture>
 
 ### 从源码构建
 
@@ -101,9 +62,9 @@ _主窗口界面：Finder 本地磁盘已挂载，Infuse 本机连接就绪。_
 
 在 Finder 中按顺序双击：
 
-1. `Scripts/01 构建引擎.command`：下载已锁定并校验的 rclone 源码，构建Apple Silicon 引擎；
+1. `Scripts/01 构建引擎.command`：下载已锁定并校验的 rclone 源码，构建 Apple Silicon 引擎；
 2. `Scripts/02 打包应用.command`：运行核心冒烟测试，编译 Apple Silicon 版本，签名并生成 `.build/QuarkFS.app`；
-3. `Scripts/03 生成发布包.command`：生成Apple Silicon ZIP 和 SHA-256 校验文件。
+3. `Scripts/03 生成发布包.command`：生成 `QuarkFS-macOS-arm64.zip` 和 SHA-256 校验文件。对外发布时在包名中加入版本号，并重新生成校验文件。
 
 本机安装或升级请运行 `Scripts/05 安全安装升级.command`。脚本会检查应用已经退出，验证新包，并把旧版保存为经过解压比对的 ZIP 后替换 `/Applications/QuarkFS.app`。不要把旧版展开为 `QuarkFS 1.x.app` 放在文稿、下载或备份目录；这会被 Spotlight 收录为另一个启动入口。项目根目录 `01 升级备份` 中保留的 ZIP 可用于恢复，不随构建清理删除，也不提交到 Git；账号与设置仍使用原有位置。
 
@@ -122,9 +83,24 @@ QuarkFS 运行并完成登录后，会自动启动只读 WebDAV。Infuse 的字�
 | HTTPS | 关闭 |
 | 用户名 / 密码 | `quarkfs` / 点“复制连接信息”获取（每台 Mac 首次启动时随机生成，之后保持不变） |
 
-在连接区域可以点击“复制连接信息”和“打开 Infuse”。复制的内容包含用户名和密码；密码只保存在仅当前用户可读的 `~/Library/Application Support/com.holmes.QuarkFS/WebDAV-Credentials.json`，以环境变量传给引擎，不出现在进程参数中。端口被占用时，输入 1024–65535 之间的新端口并点击“应用端口”，随后同步修改 Infuse 的连接设置；已被其他程序占用的端口会直接拒绝，不会先停止正在使用的连接。点击“停止”仅关闭 Infuse 连接，不影响 Finder 挂载。重新打开窗口会保留本次运行中的停止状态；重新启动 App 后会自动连接。
+在连接区域可以点击“复制连接信息”和“打开 Infuse”。复制的内容包含用户名和密码；密码只保存在仅当前用户可读的 `~/Library/Application Support/com.holmes.QuarkFS/WebDAV-Credentials.json`，以环境变量传给引擎，不出现在进程参数中。端口被占用时，展开“连接设置”，输入 1024–65535 之间的新端口并点击“应用端口”，随后同步修改 Infuse 的连接设置；已被其他程序占用的端口会直接拒绝，不会先停止正在使用的连接。点击“停止”仅关闭 Infuse 连接，不影响 Finder 挂载。重新打开窗口会保留本次运行中的停止状态；重新启动 App 后会自动连接。
 
-如果 Infuse 看不到目录，先回到 QuarkFS 确认“Infuse 本机连接”显示“已就绪”，再点“重新启动”；不要把 `~/Quark` 当作 Infuse 的网络地址。
+如果 Infuse 看不到目录，先回到 QuarkFS 确认“Infuse 本机连接”显示“已就绪”，再展开“连接设置”，点“重新启动”；不要把 `~/Quark` 当作 Infuse 的网络地址。
+
+## Flayer
+
+使用带有 QuarkFS 专用来源的 Flayer 时，先在同一台 Mac 上登录 QuarkFS，等“Infuse 本机连接”显示“已就绪”。在 Flayer 中打开 **文件 → NAS 与媒体库…**（⇧⌘N），选择“网盘 → 夸克网盘（QuarkFS）”。专用来源自动读取本机端口和连接凭据，不必填写夸克账号密码，也不依赖 macFUSE。修改端口或重启 WebDAV 后，在 Flayer 重试。若当前版本没有此入口，可在支持 WebDAV 的播放器里按上表添加。
+
+## 常见问题
+
+- **连接异常：** 点“重新检查”，在“组件与账号”确认状态。WebDAV 端口和重启操作在“连接设置”。“运行记录”支持搜索近期错误，分享前先移除个人路径、文件名和凭据。
+- **缓存选项不可用：** 先停止播放、卸载 Finder 磁盘，等待操作完成。在“空间与缓存”查看用量和策略。清理缓存会短暂中断正在运行的 WebDAV 连接。
+- **检查更新：** 在“版本与更新”查看上次检查时间、开关自动检查。发现新版后点“查看发行页面”打开 GitHub，QuarkFS 不会自动下载安装。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/update-dark.png">
+  <img alt="升级提示示例：从 1.3.0 检测到 2.0.0，显示纯文本说明和发行页入口" src="docs/images/update-light.png" width="680">
+</picture>
 
 ### 大文件读取与限制
 
@@ -165,7 +141,7 @@ QuarkFS 的只读挂载与 WebDAV 都会拒绝写入网盘，两条读取路径�
 
 运行期配置保存在仅当前用户可访问的目录中，正常退出后删除，异常退出后在下次启动时删除。缓存清理器会拒绝根目录或中间目录上的符号链接，避免越界删除。挂载磁盘仍在使用、无法卸载时，App 会取消退出并保留连接。扫码期间使用独立的内存 Cookie 存储，完成网盘会话校验后才保存到 macOS 钥匙串。引擎日志只记录 NOTICE 及以上级别，每个日志超过 10 MB 时轮换并只保留一个备份。日志可能包含网络错误和文件路径，请在提交 Issue 前自行检查并脱敏。
 
-更新检查仅访问 `api.github.com` 上 `007xf/QuarkFS` 仓库的公开发行信息：在“自动检查更新”开启时（默认开启），启动后和运行期间每 24 小时最多自动检查一次；因设备离线失败的自动检查会在 1 小时后重试，最多 3 次，之后等待 24 小时（手动检查、成功、被限流或非离线失败会重新计时 24 小时）；也可随时手动点击“检查更新”或菜单中的“检查更新…”。请求使用临时会话，禁用 Cookie、缓存、凭据存储和重定向，除 `User-Agent` 中的当前 QuarkFS 版本号外不发送任何账号、文件名或设备标识（与任何网络请求一样，GitHub 会看到请求的 IP 地址）。QuarkFS 绝不自动下载或安装更新，点击“查看发行页面”仅在默认浏览器中打开经校验的 `https://github.com/007xf/QuarkFS` 页面。如不需要自动检查，可在主窗口“版本与更新”卡片中关闭“自动检查更新”。
+更新检查仅访问 `api.github.com` 上 `007xf/QuarkFS` 仓库的公开发行信息：在“自动检查更新”开启时（默认开启），启动后和运行期间每 24 小时最多自动检查一次；因设备离线失败的自动检查会在 1 小时后重试，最多 3 次，之后等待 24 小时（手动检查、成功、被限流或非离线失败会重新计时 24 小时）；也可随时手动点击“检查更新”或菜单中的“检查更新…”。请求使用临时会话，禁用 Cookie、缓存、凭据存储和重定向，除 `User-Agent` 中的当前 QuarkFS 版本号外不发送任何账号、文件名或设备标识（与任何网络请求一样，GitHub 会看到请求的 IP 地址）。QuarkFS 绝不自动下载或安装更新，点击“查看发行页面”仅在默认浏览器中打开经校验的 `https://github.com/007xf/QuarkFS` 页面。如不需要自动检查，可在侧栏“版本与更新”页面中关闭“自动检查更新”。
 
 钥匙串第一次询问时，请输入 Mac 登录密码并选择“始终允许”。应用会在同一次运行中复用已转换的凭据，挂载、卸载、重新挂载不会重复读取钥匙串。ad-hoc 签名的开发包在升级后可能被 macOS 视为新应用并再次询问一次。
 
@@ -198,9 +174,10 @@ Scripts/03 生成发布包.command 生成 ZIP 与 SHA-256
 ## 开发验证
 
 - `swift run --disable-sandbox --build-system native QuarkFSSmokeTests`：进程大输出/超时、缓存符号链接、挂载路径、旧设置迁移、WebDAV 响应与登录失败回归。
+- `zsh Tests/QuarkFSCoreTests/RenderUpdateSnapshots.zsh --readme .build/readme-preview`：用示例状态离屏渲染原生主窗口、更新提示、菜单栏图标和小窗口测试，不截取桌面。
 - `Scripts/04 检查应用行为.command`：使用本机测试服务验证启动、停止、端口切换、清理缓存、退出登录和 App 退出；不使用真实账号。
 - `Scripts/06 检查单实例.command`：用独立进程验证同时启动保护、崩溃后的锁恢复、正常释放与符号链接拒绝。
-- `zsh Tests/QuarkFSCoreTests/ScriptChecks.zsh`：在临时目录中检查测试脚本只链接当前源码、发布脚本拒绝缺少 cmount 的引擎、安装脚本的校验提示与中断恢复，以及 Gatekeeper 说明；不会运行安装脚本本身。
+- `zsh Tests/QuarkFSCoreTests/ScriptChecks.zsh`：在临时目录中检查测试脚本只链接当前源码、发布脚本拒绝缺少 cmount 的引擎、安装脚本的校验提示与中断恢复，以及 Gatekeeper 说明。只对临时测试应用运行隔离的安装脚本副本，不替换已安装的应用。
 - 构建引擎后可运行 `python3 Tests/QuarkFSCoreTests/EngineIntegration.py .build/engine/rclone --mount`，使用临时文件检查运行配置解析、WebDAV 认证、分段读取、只读保护、日志参数及 macFUSE 挂载。
 - 已安装并允许 macFUSE 的 Mac 可额外运行 `QUARKFS_TEST_REAL_ENGINE_PATH="$PWD/.build/engine/rclone" QUARKFS_TEST_BUSY_FIRST=1 "Scripts/04 检查应用行为.command"`：通过 AppModel 使用真实引擎挂载临时本地文件，检查读取、卸载、重新挂载、重复点击互斥与一次性 EBUSY 重试，并连续验证六次快速失败的错误捕获；不读取真实夸克账号。测试仅挂载本次创建的临时目录，失败时先尝试正常退出。
 - GitHub CI 同时执行无账号回归检查并编译 Apple Silicon 版本。

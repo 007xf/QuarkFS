@@ -83,13 +83,12 @@ struct QRLoginView: View {
     let onSuccess: (String) async -> Bool
 
     var body: some View {
-        VStack(spacing: 18) {
-            Image(systemName: "qrcode.viewfinder")
-                .font(.system(size: 34, weight: .semibold))
-                .foregroundStyle(.tint)
-
-            Text("登录夸克网盘")
-                .font(.title2.bold())
+        VStack(spacing: 16) {
+            VStack(spacing: 6) {
+                Text("登录夸克网盘").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                Text("使用夸克 App 扫码，在手机上确认登录。")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
 
             Group {
                 if let url = model.scanURL, let image = QRCodeGenerator.image(for: url.absoluteString) {
@@ -99,8 +98,11 @@ struct QRLoginView: View {
                         .frame(width: 230, height: 230)
                         .padding(12)
                         .background(.white, in: RoundedRectangle(cornerRadius: 16))
+                        .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(.quaternary))
+                        .accessibilityLabel("夸克登录二维码")
                 } else if model.isWorking {
                     ProgressView()
+                        .accessibilityLabel("正在生成二维码")
                         .controlSize(.large)
                         .frame(width: 254, height: 254)
                 }
@@ -111,10 +113,13 @@ struct QRLoginView: View {
                 .multilineTextAlignment(.center)
 
             if let error = model.errorText {
-                Text(error)
-                    .foregroundStyle(.red)
-                    .font(.callout)
-                    .multilineTextAlignment(.center)
+                ScrollView {
+                    Text(verbatim: error)
+                        .foregroundStyle(.red).font(.callout)
+                        .textSelection(.enabled).multilineTextAlignment(.center)
+                        .frame(maxWidth: .infinity)
+                }
+                .frame(maxHeight: 160)
                 Button("重新生成") {
                     model.isWorking = true
                     model.errorText = nil
@@ -122,11 +127,16 @@ struct QRLoginView: View {
                 }
             }
 
-            Button("取消") { dismiss() }
-                .keyboardShortcut(.cancelAction)
+            Divider()
+            HStack {
+                Label("登录信息保存在钥匙串中", systemImage: "lock")
+                    .font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
         }
         .padding(28)
-        .frame(width: 360, height: 500)
+        .frame(width: 370)
         .onAppear { model.start(onSuccess: onSuccess) }
         .onDisappear { model.cancel() }
     }

@@ -24,6 +24,11 @@ elif args[:2] == ["cmount", "quark:"] and (Path(args[args.index("--config") + 1]
     # Simulated mount for the fake /sbin/mount table used by AppBehaviorChecks.
     support = Path(args[args.index("--config") + 1]).parent.parent
     table = support / "fake-mount-table"
+    if (support / "fake-mount-busy").exists():
+        count = support / "fake-busy-attempts"
+        count.write_text(str(int(count.read_text()) + 1 if count.exists() else 1))
+        print("mount_macfuse: mount failed test@/dev/macfuse: Resource busy", file=sys.stderr, flush=True)
+        sys.exit(1)
     line = "quark{fixture}: on " + args[2].replace(" ", "\\040") + " (macfuse, nodev, nosuid, read-only)\n"
     if (support / "fake-mount-pipe-holder").exists():
         # Like macFUSE's mount helpers, a child in its own session keeps the

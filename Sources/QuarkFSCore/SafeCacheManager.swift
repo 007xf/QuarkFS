@@ -57,19 +57,68 @@ public struct SafeCacheManager: Sendable {
     }
 
     public func clear() throws {
-        try validateRoot()
+        let descriptor = try openRoot(create: true)
+        defer { close(descriptor) }
+        try Self.emptyDirectory(descriptor, device: Self.device(for: descriptor))
+    }
 
-        // Open or create the app-owned directories without following links.
-        var directory = try Self.openOrCreateDirectory(at: allowedParent)
-        defer { close(directory) }
-        let device = try Self.device(for: directory)
-        for component in cacheRoot.pathComponents.dropFirst(allowedParent.pathComponents.count) {
-            let child = try Self.openOrCreateDirectory(component, in: directory)
-            close(directory)
-            directory = child
-            guard try Self.device(for: directory) == device else { throw SafeCacheError.unsafePath }
+    /// Hold the existing engine cache from before launch until final cleanup.
+    /// Never apply a deferred deletion to a new directory at an old pathname.
+    public final class PinnedRoot: Sendable {
+        private let manager: SafeCacheManager
+        private let descriptor: Int32
+
+        fileprivate init(manager: SafeCacheManager, descriptor: Int32) {
+            self.manager = manager
+            self.descriptor = descriptor
         }
-        try Self.emptyDirectory(directory, device: device)
+
+        deinit { close(descriptor) }
+
+        public func validate() throws {
+            try manager.validateRoot()
+            var original = stat()
+            var current = stat()
+            guard fstat(descriptor, &original) == 0, lstat(manager.cacheRoot.path, &current) == 0,
+                  original.st_dev == current.st_dev, original.st_ino == current.st_ino,
+                  current.st_uid == geteuid(), (current.st_mode & S_IFMT) == S_IFDIR else {
+                throw SafeCacheError.unsafePath
+            }
+        }
+
+        public func clear() throws {
+            try validate()
+            // The visible root is never unlinked. Even if the path changes
+            // after validation, recursion stays relative to the original FD.
+            try SafeCacheManager.emptyDirectory(descriptor, device: SafeCacheManager.device(for: descriptor))
+        }
+    }
+
+    public func pinExistingRoot() throws -> PinnedRoot {
+        let root = PinnedRoot(manager: self, descriptor: try openRoot(create: false))
+        try root.validate()
+        return root
+    }
+
+    private func openRoot(create: Bool) throws -> Int32 {
+        try validateRoot()
+        let flags = Self.directoryOptions | O_NOFOLLOW
+        var directory = create ? try Self.openOrCreateDirectory(at: allowedParent) : open(allowedParent.path, flags)
+        guard directory >= 0 else { throw Self.fileError() }
+        do {
+            let device = try Self.device(for: directory)
+            for component in cacheRoot.pathComponents.dropFirst(allowedParent.pathComponents.count) {
+                let child = create ? try Self.openOrCreateDirectory(component, in: directory) : openat(directory, component, flags)
+                guard child >= 0 else { throw Self.fileError() }
+                close(directory)
+                directory = child
+                guard try Self.device(for: directory) == device else { throw SafeCacheError.unsafePath }
+            }
+            return directory
+        } catch {
+            close(directory)
+            throw error
+        }
     }
 
     private static func openOrCreateDirectory(at url: URL, options: Int32 = directoryOptions | O_NOFOLLOW) throws -> Int32 {

@@ -19,7 +19,7 @@ struct QuarkFSApp: App {
                 .onAppear { appDelegate.model = model }
         }
         .windowStyle(.hiddenTitleBar)
-        .defaultSize(width: 780, height: 820)
+        .defaultSize(width: 826, height: 546)
 
         MenuBarExtra {
             MenuBarContent(model: model)
@@ -50,7 +50,7 @@ private struct QuarkFSCommands: Commands {
 
     var body: some Commands {
         CommandGroup(after: .appInfo) {
-            Button("检查更新…") {
+            Button("检查更新…", systemImage: "arrow.down.circle") {
                 openWindow(id: "main")
                 NSApplication.shared.activate(ignoringOtherApps: true)
                 model.requestUpdateCardFocus()
@@ -77,13 +77,13 @@ private struct QuarkFSCommands: Commands {
             .appShortcut(model.shortcut(for: .toggleMount))
             .disabled(model.isBusy || model.isChecking || (isConnected ? model.status == .unmounting : (!model.preflight.ready || model.mountOperationInProgress)))
 
-            Button("在 Finder 中打开") {
+            Button("在 Finder 中打开", systemImage: "folder") {
                 model.openMountFolder()
             }
             .appShortcut(model.shortcut(for: .openFinder))
             .disabled(!model.preflight.mountDirectoryReady)
 
-            Button("重新检查") {
+            Button("重新检查", systemImage: "arrow.clockwise") {
                 Task { await model.refreshPreflight() }
                 model.refreshCacheUsage()
             }
@@ -109,7 +109,7 @@ private struct ShortcutSettingsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("自定义快捷键")
+                Label("自定义快捷键", systemImage: "keyboard")
                     .font(.title2.bold())
                 Text("点击快捷键框后直接按下新组合；Esc 取消，Delete 清除。")
                     .foregroundStyle(.secondary)
@@ -316,39 +316,39 @@ private struct MenuBarContent: View {
 
         Divider()
 
-        Button("打开 QuarkFS") {
+        Button("打开 QuarkFS", systemImage: "macwindow") {
             openWindow(id: "main")
             NSApplication.shared.activate(ignoringOtherApps: true)
         }
         .appShortcut(model.shortcut(for: .showWindow))
 
         if model.shouldOfferUnmount {
-            Button("卸载 Quark") {
+            Button("卸载 Quark", systemImage: "eject") {
                 model.unmount()
             }
             .appShortcut(model.shortcut(for: .toggleMount))
             .disabled(model.status == .unmounting || model.isBusy)
         } else {
-            Button("挂载 Quark") {
+            Button("挂载 Quark", systemImage: "externaldrive") {
                 Task { await model.mount() }
             }
             .appShortcut(model.shortcut(for: .toggleMount))
             .disabled(!model.preflight.ready || model.mountOperationInProgress || model.isBusy || model.isChecking)
         }
 
-        Button("在 Finder 中打开") {
+        Button("在 Finder 中打开", systemImage: "folder") {
             model.openMountFolder()
         }
         .appShortcut(model.shortcut(for: .openFinder))
         .disabled(!model.preflight.mountDirectoryReady)
 
-        Button("重新检查") {
+        Button("重新检查", systemImage: "arrow.clockwise") {
             Task { await model.refreshPreflight() }
             model.refreshCacheUsage()
         }
         .appShortcut(model.shortcut(for: .refresh))
 
-        Button("清理磁盘缓存") {
+        Button("清理磁盘缓存", systemImage: "internaldrive") {
             Task { await model.clearCache() }
         }
         .appShortcut(model.shortcut(for: .clearCache))
@@ -360,15 +360,17 @@ private struct MenuBarContent: View {
         if let issue = model.readIssue {
             Text("最近问题 · \(issue)")
         }
-        Button(model.infuseBridgeActive ? "停止 Infuse 连接" : "启动 Infuse 连接") {
+        Button(model.infuseBridgeActive ? "停止 Infuse 连接" : "启动 Infuse 连接",
+               systemImage: model.infuseBridgeActive ? "stop.circle" : "play.circle") {
             Task {
                 if model.infuseBridgeActive { await model.disconnectInfuseBridge() }
                 else { await model.restartInfuseBridge() }
             }
         }
-        .disabled(model.isBusy || !model.preflight.hasCredential || !model.preflight.engine.isQuarkCapable)
-        Button("复制 Infuse 连接信息") { model.copyInfuseConnection() }
-        Button("打开 Infuse") { model.openInfuse() }
+        .disabled(model.isBusy || (!model.infuseBridgeActive &&
+            (!model.preflight.hasCredential || !model.preflight.engine.isQuarkCapable || model.isChecking)))
+        Button("复制 Infuse 连接信息", systemImage: "doc.on.doc") { model.copyInfuseConnection() }
+        Button("打开 Infuse", systemImage: "play.rectangle") { model.openInfuse() }
 
         Divider()
 
@@ -379,7 +381,7 @@ private struct MenuBarContent: View {
             }
         }
 
-        Button("检查更新…") {
+        Button("检查更新…", systemImage: "arrow.down.circle") {
             openWindow(id: "main")
             NSApplication.shared.activate(ignoringOtherApps: true)
             model.requestUpdateCardFocus()
@@ -387,7 +389,7 @@ private struct MenuBarContent: View {
         }
 
         SettingsLink {
-            Text("自定义快捷键…")
+            Label("自定义快捷键…", systemImage: "keyboard")
         }
 
         Divider()

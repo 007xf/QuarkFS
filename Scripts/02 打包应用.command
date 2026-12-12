@@ -102,9 +102,15 @@ cp "$PROJECT_DIR"/docs/images/{window,menubar,update}-{light,dark}.png "$APP_DIR
 cp "$PROJECT_DIR/01 项目说明.md" "$APP_DIR/Contents/Resources/Documentation/PROJECT_OVERVIEW.md"
 cp "$PROJECT_DIR/02 安装与使用.md" "$APP_DIR/Contents/Resources/Documentation/INSTALL.md"
 cp "$PROJECT_DIR/04 免责声明.md" "$APP_DIR/Contents/Resources/Documentation/DISCLAIMER.md"
+# Only the packaged documentation uses these ASCII filenames. Keep source
+# links intact and avoid non-ASCII ZIP entries that some extractors misread.
+LC_ALL=C /usr/bin/sed -i '' -e 's|(04%20免责声明\.md)|(DISCLAIMER.md)|g' \
+  -e 's|(05%20更新记录\.md)|(CHANGELOG.md)|g' \
+  "$APP_DIR/Contents/Resources/Documentation"/{README,README.zh-CN,PROJECT_OVERVIEW}.md
 chmod 755 "$APP_DIR/Contents/MacOS/QuarkFS" "$APP_DIR/Contents/Resources/Engine/rclone"
 codesign --force --deep --sign - "$APP_DIR"
 codesign --verify --deep --strict --verbose=2 "$APP_DIR"
+python3 -I -B "$PROJECT_DIR/Tests/QuarkFSCoreTests/ReleaseContractChecks.py" "$APP_DIR"
 
 # Only replace the reproducible build artifact after signing verification. The
 # installed application is managed exclusively by the safe upgrade script.

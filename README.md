@@ -2,93 +2,54 @@
 
 English | [简体中文](README.zh-CN.md)
 
-QuarkFS is an unofficial macOS menu-bar app that makes Quark Drive (夸克网盘) available, read-only, to Finder, Infuse and other players that open local files. It has two independent read paths:
+Browse Quark Drive in Finder or play files through a local WebDAV connection. QuarkFS is an unofficial, **read-only** menu-bar app for **Apple Silicon Macs running macOS 14 or later**. It does not upload, rename, or delete cloud files.
 
-```text
-Finder / other local-file apps ──► macFUSE mount ──► bundled rclone engine ──► Quark
-Infuse ─────────────────────────► read-only WebDAV on 127.0.0.1:8686 ──► same engine ──► Quark
-```
+[Download 2.0.0 for Apple Silicon](https://github.com/007xf/QuarkFS/releases/tag/v2.0.0) · [Installation](#quick-start) · [Infuse](#infuse-setup) · [Flayer](#flayer) · [Troubleshooting](#troubleshooting)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/window-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="docs/images/window-light.png">
-  <img alt="QuarkFS main window showing the Finder disk mounted at /Users/you/Quark and the local Infuse WebDAV connection ready on 127.0.0.1:8686" src="docs/images/window-light.png" width="780">
+  <img alt="QuarkFS 2.0.0 showing the Finder disk mounted at /Users/you/Quark and the local WebDAV service ready on 127.0.0.1:8686" src="docs/images/window-light.png" width="826">
 </picture>
 
-_Main window with the Finder disk mounted and the local Infuse connection ready. The app interface shown in the pictures is in Simplified Chinese; the Chinese labels are given in parentheses below where you need to find a button._
+_Connection overview, rendered from the native window with sample data. The interface is in Simplified Chinese; the labels below match the app._
 
-The second path exists because Infuse does not accept a macFUSE folder as a media source. The WebDAV server binds to the loopback address only, so it is not reachable from the local network. It requires a user name and a password generated on this Mac, so other users, sandboxed apps and web pages cannot read it anonymously. QuarkFS stops the bridge process when it quits. After a crash, it uses its process record to stop a leftover bridge the next time you open QuarkFS.
+## What's new in 2.0.0 (build 1)
+
+- **Two independent connections.** Open a mounted folder, unmount it, or start and stop WebDAV from one page. Expand `挂载设置` for the folder and `连接设置` for the port. The main window no longer requires scrolling through logs and settings to find these controls.
+- **A sidebar for maintenance.** Check disk usage, change cache policy, manage the account, or search the last 120 activity entries, newest first. The update command opens the updates page directly.
+- **The window stays responsive during mount checks.** QuarkFS reads the mount table in the background. If the result is incomplete or the folder changes, the app stops the operation rather than assume the folder is free.
+- **Less waiting when starting WebDAV.** QuarkFS checks the local listener sooner. It still verifies the process and reads the root directory before reporting that a player can connect. This change does not increase network throughput.
+- **Same engine and connection settings as 1.3.0.** The account, port, mount folder, cache preferences and in-app shortcuts stay in place. Build numbers restart at 1 for this release; the update check compares release versions, so 2.0.0 is newer than 1.3.0 (build 9).
+
+Use only files you are authorised to read. QuarkFS reports provider limits, including size restrictions. A healthy local connection does not mean the provider will allow every file. See [large files](#large-files).
 
 > **Security notice:** versions 1.0.0 to 1.1.2 served the local WebDAV without authentication. Upgrade to 1.1.3 or later. See [GHSA-vv59-62m4-xmr6](https://github.com/007xf/QuarkFS/security/advisories/GHSA-vv59-62m4-xmr6).
-
-## What's new in 1.3.0 (build 9)
-
-- Recover from interrupted transfers of authorized files with at most two additional content requests per segment. After any bytes have been read, resume only with a matching effective URL, strong ETag and verified remaining range. Otherwise stop and report an incomplete read. Access denials, expired sessions and rate limits are not retried. Detect version changes between consecutive segments and discard an unverified read-only cache entry before reusing it.
-- Closing the QR sheet after saving no longer interrupts the new connection. Cancelling before save keeps the old account. Avoid mistaking movie filenames for sign-in or size-limit errors.
-- The installer leaves the original application in place if it cannot confirm that QuarkFS has stopped. The release ZIP contains the application only, without build-machine metadata sidecars.
-- Engine diagnostics that finish after stopping or switching engines are discarded. Bursts of activity lines update the last 120 entries in one operation. Commands that return more than 4 MiB of text on either output stream fail explicitly rather than returning partial state; this is not a media or cache limit.
-- Cloud login and file requests use the QuarkFS application identity. Existing account credentials, cache preferences, mount path and WebDAV port are preserved. See [Large files](#large-files) for the compatibility change.
-- Readiness requires a valid, complete DAV listing with the requested root collection. Rate limiting and temporary service errors are reported separately from sign-in failures.
-- For local players, the private process record may advertise `maxConcurrentStreams: 1`, a conservative hint rather than a throughput guarantee or proof of who owns the listener. Treat an absent hint the same way; still verify the process, port and authentication.
-
-## What's new in 1.2.2
-
-- Local players can keep using the same WebDAV credentials during simultaneous first reads or repair. A transient file error no longer silently rotates the password. Both credentials and the engine record are published privately and atomically.
-- The engine record now includes optional app-version and listener-port hints. Players must still verify the process and listener. If QuarkFS cannot publish the record, it stops the new bridge and explains why instead of showing it as ready.
-- Startup still checks a directory listing, but requests only the resource type. A readable child no longer hides a denied, missing, or non-directory root. Engine-log rotation no longer loses the first line of the replacement log or combines it with an earlier partial line.
-- The transfer engine, cache policy, and upstream limits are unchanged. A smaller startup metadata response is **not** evidence of faster video playback.
-
-## What's new in 1.2.1
-
-- WebDAV now uses smaller upstream read chunks and a smaller memory buffer. The Balanced and High performance mounts also use a smaller memory buffer and move read-ahead to disk. These changes aim to reduce the amount of intervening data a player has to wait for when seeking. Measured once on one account (High performance policy, local WebDAV): a forward seek of about 96 MiB inside an open file returned no data within 75 seconds on 1.2.0 and its first byte after 1.2 to 1.7 seconds on 1.2.1; the time to open a file, or to seek to a part that was never read, did not change, and the drive's own speed limits are not affected. Other policies and other players have not been measured.
-- **Short-lived cache in the default policy.** No residue now caches WebDAV reads on disk while the service is running. Cached video is cleared about a minute after the file closes, and the cache is emptied when the service stops.
-
-## What's new in 1.2.0
-
-- Earlier releases handled large files differently. See the [current limits](#large-files) before upgrading.
-- **Check for updates.** QuarkFS can check GitHub's public release metadata for this repository automatically (at most once every 24 hours, enabled by default and toggleable in the "Version & updates" card) or on demand from the window, menu bar or app menu. It only reports newer versions and opens the official release page; it never downloads or installs updates automatically.
-
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/images/update-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="docs/images/update-light.png">
-    <img alt="Version & updates card showing a newer 1.2.0 release found, release notes, and a button to open the release page" src="docs/images/update-light.png" width="780">
-  </picture>
-
-- **New menu-bar glyph.** The status-bar icon is now a monochrome template glyph (cloud, stream and drive) whose shape indicates the current state—not mounted, mounting/unmounting, mounted, or needs attention—without relying on colour.
-
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/images/menubar-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="docs/images/menubar-light.png">
-    <img alt="Illustration of the four menu-bar glyph states: Not mounted, Mounting / Unmounting, Mounted, and Needs attention" src="docs/images/menubar-light.png" width="780">
-  </picture>
-
-  _Illustration of the four menu-bar glyph states enlarged to show their shapes (not a screenshot of a real macOS menu bar)._
-
-## Features
-
-- Menu-bar app with a monochrome template glyph (cloud, stream and drive) whose shape changes for idle, mounting/unmounting, mounted and needs-attention states without relying on colour.
-- Read-only macFUSE mount, at `~/Quark` by default.
-- Read-only local WebDAV that starts automatically, at `http://127.0.0.1:8686` by default. It can be started and stopped on its own, the port can be changed, and there are buttons to copy the connection details and to open Infuse.
-- A connection shows "Ready" only after a real WebDAV directory check passes. A busy port or a failed login is reported as an error. During playback, a download refused by Quark (for example code 23018, the download size limit), an expired login or repeated read failures are shown in the connection area, the menu bar and the activity log.
-- The mount folder is chosen with a picker and applied explicitly. Folders that contain files, or that overlap the app's own data, are refused. No folder is created while you type.
-- "First-time setup" is shown only while a component or the account is not ready, and hides once everything is fine. "Components & account" in the top-right corner opens it again, and is where you log out.
-- Log in by scanning a QR code or by pasting a Cookie. The login is stored only in the macOS Keychain, never in the repository or in a plain-text configuration file.
-- Three cache policies, "No residue", "Balanced" and "High performance", plus a dedicated cache cleaner.
-- Optional update check (notice only, never an automatic download or install): checks GitHub's public release metadata for this repository at most once every 24 hours when enabled, or on demand from the "Version & updates" (版本与更新) card, menu bar or app menu.
-- Default shortcuts: `⌥⌘O` show window, `⌥⌘E` mount/unmount, `⌥⌘F` open in Finder, `⌥⌘R` re-check, `⌥⌘K` clear cache.
-- A shortcut recorder: click the field and press the keys. Esc cancels, Delete clears, and a combination already in use is refused.
-- The app and the bundled engine are built for Apple Silicon (arm64).
 
 ## Quick start
 
 ### Use the release package
 
-1. You need an Apple Silicon (M-series) Mac running macOS 14 or later.
-2. For the Finder mount, install [macFUSE](https://macfuse.github.io/), allow the system extension when macOS asks, and restart. Skip this step if you only use the Infuse connection.
-3. Download `QuarkFS-macOS-arm64.zip` from [GitHub Releases](https://github.com/007xf/QuarkFS/releases/latest), unzip it, and drag `QuarkFS.app` into Applications.
-4. The package is ad-hoc signed and not notarized with an Apple Developer ID, so Gatekeeper blocks the first launch. On macOS 15 and later: double-click the app once, then go to System Settings → Privacy & Security, click "Open Anyway" at the bottom and confirm (right-click → Open no longer works from macOS 15). On macOS 14: right-click the app in Finder and choose Open.
-5. Open QuarkFS and scan the QR code to log in to Quark. The Infuse connection starts automatically. For Finder, click "Mount Quark" (挂载 Quark) once the checks pass.
-6. In Infuse, add a WebDAV share: server `127.0.0.1`, port `8686`, path `/`, user name `quarkfs`, and the password from "Copy connection info" (复制连接信息) in QuarkFS. You can also just use `~/Quark` in Finder.
+1. From [v2.0.0](https://github.com/007xf/QuarkFS/releases/tag/v2.0.0), download `QuarkFS-2.0.0-macOS-arm64.zip` and its `.sha256` file into the same folder. Run `shasum -a 256 -c QuarkFS-2.0.0-macOS-arm64.zip.sha256` there before installing. Stop if the checksum does not match.
+2. Upgrading? Stop playback, unmount in QuarkFS, then **quit** the app. Unzip and move `QuarkFS.app` into Applications, replacing the old copy. Keep backups zipped so Spotlight finds only one app.
+3. The app is **ad-hoc signed, not Developer ID signed or notarized**. If you trust and have verified the release but Gatekeeper blocks it, try opening once. On macOS 15 or later, use System Settings → Privacy & Security → **Open Anyway** if offered. On macOS 14, Control-click the app in Finder and choose Open.
+4. Open `连接概览` → `扫码登录` and confirm in the Quark app on your phone. For other login options, see `组件与账号`. Login information is stored in the macOS Keychain. Do not share your login Cookie or copied connection details.
+5. Pick either or both paths below. QuarkFS must remain running.
+
+| To use | What to do |
+| --- | --- |
+| Finder or a local-file player | Install [macFUSE](https://macfuse.github.io/) and follow the macOS extension approval and restart prompts. Recheck `组件与账号`, then choose `连接概览` → `挂载 Quark` → `在 Finder 中打开`. The default folder is `~/Quark`. To change it, unmount, expand `挂载设置` and select an empty folder or enter one and click `应用`. |
+| Infuse, Flayer or a WebDAV player on the same Mac | **No macFUSE required.** WebDAV starts after login. Wait for `Infuse 本机连接` → `已就绪`. If stopped, click `启动连接`. Stopping this service does not unmount the Finder disk. |
+
+Both paths use the bundled rclone engine. WebDAV listens only on the Mac's loopback address, requires authentication and is not a LAN share. After a crash QuarkFS checks its private process record before stopping a leftover bridge at the next launch. [Architecture and verification](docs/architecture.md)
+
+### Menu bar and keyboard
+
+The monochrome menu-bar icon indicates mount state and read problems by shape. The menu also shows the separate WebDAV status. From the window, use `自定义快捷键` to record new combinations (Esc cancels, Delete clears). Shortcuts apply only when QuarkFS is active: `⌥⌘O` show window, `⌥⌘E` mount/unmount, `⌥⌘F` open Finder, `⌥⌘R` recheck, `⌥⌘K` clear cache.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/menubar-dark.png">
+  <img alt="Magnified glyph illustrations for idle, working, mounted and attention states" src="docs/images/menubar-light.png" width="660">
+</picture>
 
 ### Build from source
 
@@ -103,7 +64,7 @@ Double-click these in Finder, in order, or run them in a terminal:
 
 1. `Scripts/01 构建引擎.command` downloads the pinned, checksum-verified rclone source and builds the Apple Silicon engine.
 2. `Scripts/02 打包应用.command` runs the core smoke tests, compiles the app, signs it and produces `.build/QuarkFS.app`.
-3. `Scripts/03 生成发布包.command` produces the ZIP and its SHA-256 file.
+3. `Scripts/03 生成发布包.command` produces `QuarkFS-macOS-arm64.zip` and its SHA-256 file. Published builds add the version to the archive name and regenerate its checksum.
 
 To install or upgrade on your own Mac, run `Scripts/05 安全安装升级.command`. It checks that the app has quit, verifies the new package, saves the old version as a ZIP that is compared after extraction, and then replaces `/Applications/QuarkFS.app`. Do not keep an unpacked old copy such as `QuarkFS 1.x.app` in Documents, Downloads or a backup folder, because Spotlight will index it as a second launch target. The ZIPs in `01 升级备份` at the project root can be used to roll back. They survive build cleaning and are not committed to Git. Your account and settings stay where they were.
 
@@ -124,9 +85,24 @@ Once QuarkFS is running and logged in, the read-only WebDAV starts automatically
 
 The connection area has "Copy connection info" and "Open Infuse" buttons. The copied text contains the user name and the password. The password is stored only in `~/Library/Application Support/com.holmes.QuarkFS/WebDAV-Credentials.json`, readable by the current user only. It is passed to the engine through environment variables, so it does not appear in the process arguments.
 
-If the port is taken, enter another port between 1024 and 65535, click "Apply port" (应用端口), and change the port in Infuse to match. A port already used by another program is refused before the running connection is touched. "Stop" (停止) closes only the Infuse connection and leaves the Finder mount alone. Reopening the window keeps the stopped state for the current run. The connection starts again the next time the app launches.
+If the port is taken, open "Connection settings" (连接设置), enter another port between 1024 and 65535, click "Apply port" (应用端口), and change the port in Infuse to match. A port already used by another program is refused before the running connection is touched. "Stop" (停止) closes only the Infuse connection and leaves the Finder mount alone. Reopening the window keeps the stopped state for the current run. The connection starts again the next time the app launches.
 
-If Infuse shows no folders, check that "Infuse local connection" in QuarkFS says "Ready", then click "Restart". Do not enter `~/Quark` as a network address in Infuse.
+If Infuse shows no folders, check that "Infuse local connection" in QuarkFS says "Ready", then expand 连接设置 and click "Restart" (重新启动). Do not enter `~/Quark` as a network address in Infuse.
+
+## Flayer
+
+In a Flayer version with the dedicated QuarkFS source, first sign in to QuarkFS on the same Mac and wait for `Infuse 本机连接` → `已就绪`. In Flayer open **File → NAS & Media Library…** (`文件 → NAS 与媒体库…`, ⇧⌘N), then `网盘 → 夸克网盘（QuarkFS）`. The source discovers the local port and credentials; you do not enter your Quark account password or install macFUSE. Retry in Flayer after changing the port or restarting WebDAV. If that source is absent, use a compatible player's authenticated WebDAV option as described above.
+
+## Troubleshooting
+
+- **Connection problems:** click `重新检查` and inspect `组件与账号`. Expand `连接设置` under WebDAV for port changes and restart controls. Try `运行记录` to search recent errors. Redact personal paths, filenames and secrets before sharing logs.
+- **Cache controls disabled:** stop playback, unmount the Finder disk, and wait for current operations to finish. `空间与缓存` shows disk usage and options. Clearing the cache interrupts a running WebDAV connection briefly.
+- **Updates:** `版本与更新` shows the latest check and the switch for automatic checks. Use `查看发行页面` to open GitHub; QuarkFS does not download or install updates itself.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/update-dark.png">
+  <img alt="Example update notice from 1.3.0 to 2.0.0, including plain-text notes and the link to the release" src="docs/images/update-light.png" width="680">
+</picture>
 
 ### Large files
 
@@ -167,7 +143,7 @@ All three WebDAV policies cache the ranges the player asks for without adding di
 - The cache cleaner refuses symbolic links at the root or in intermediate folders, so it cannot delete outside its own directory.
 - If the mounted disk is in use and cannot be unmounted, the app cancels quitting and keeps the connection.
 - During QR login the cookies are held in a separate in-memory store. They are saved to the Keychain only after the drive session has been verified.
-- Update checks contact only `api.github.com` for the public release information of `007xf/QuarkFS`. When "Automatic update check" (自动检查更新) is on (enabled by default), it checks at most once every 24 hours after startup and while running; an automatic check that fails because the Mac is offline is tried again an hour later, at most three times, then waits 24 hours (manual checks, successful checks, rate-limited responses, and other failures restart the 24-hour interval). You can also check on request via "Check for updates" (检查更新 / 检查更新…). Requests use an ephemeral session with cookies, cache, stored credentials and redirects disabled, and send nothing except the running app version in `User-Agent` — no account data, file names or identifiers (as with any web request, GitHub sees the request's IP address). QuarkFS never downloads or installs updates automatically; clicking "View release page" (查看发行页面) opens only the validated `https://github.com/007xf/QuarkFS` page in your default browser. Turn off automatic checks at any time in the "Version & updates" (版本与更新) card.
+- Update checks contact only `api.github.com` for the public release information of `007xf/QuarkFS`. When "Automatic update check" (自动检查更新) is on (enabled by default), it checks at most once every 24 hours after startup and while running; an automatic check that fails because the Mac is offline is tried again an hour later, at most three times, then waits 24 hours (manual checks, successful checks, rate-limited responses, and other failures restart the 24-hour interval). You can also check on request via "Check for updates" (检查更新 / 检查更新…). Requests use an ephemeral session with cookies, cache, stored credentials and redirects disabled, and send nothing except the running app version in `User-Agent` — no account data, file names or identifiers (as with any web request, GitHub sees the request's IP address). QuarkFS never downloads or installs updates automatically; clicking "View release page" (查看发行页面) opens only the validated `https://github.com/007xf/QuarkFS` page in your default browser. Turn off automatic checks at any time on the "Version & updates" (版本与更新) page.
 - Engine logs record NOTICE level and above. Each log rotates at 10 MB and keeps one backup. Logs can contain network errors and file paths, so check and redact them before attaching them to an issue.
 
 The first time the Keychain asks, enter your Mac login password and choose "Always Allow". The app reuses the converted credential for the rest of the run, so mounting, unmounting and remounting do not read the Keychain again. After an upgrade, macOS may treat an ad-hoc signed build as a new app and ask once more.
@@ -200,10 +176,11 @@ Component details and license links are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_
 
 ## Development checks
 
+- `zsh Tests/QuarkFSCoreTests/RenderUpdateSnapshots.zsh --readme .build/readme-preview` renders the native window, update notice, menu glyphs and compact-layout checks using sample state. No screenshots of the desktop are taken.
 - `swift run --disable-sandbox --build-system native QuarkFSSmokeTests`: large process output and timeouts, cache symbolic links, mount paths, migration of old settings, WebDAV responses and login-failure regressions.
 - `Scripts/04 检查应用行为.command`: uses a local test server to check start, stop, port change, cache cleaning, logout and app quit. No real account is used.
 - `Scripts/06 检查单实例.command`: uses separate processes to check the simultaneous-launch guard, lock recovery after a crash, normal release and refusal of symbolic links.
-- `zsh Tests/QuarkFSCoreTests/ScriptChecks.zsh`: in a temporary folder, checks that the test scripts link only current sources, that the release script refuses an engine without `cmount`, the installer's validation messages and interrupt recovery, and the Gatekeeper instructions. It does not run the installer itself.
+- `zsh Tests/QuarkFSCoreTests/ScriptChecks.zsh`: in a temporary folder, checks that the test scripts link only current sources, that the release script refuses an engine without `cmount`, the installer's validation messages and interrupt recovery, and the Gatekeeper instructions. It runs a copy of the installer against disposable test apps, not your installed copy.
 - After building the engine, `python3 Tests/QuarkFSCoreTests/EngineIntegration.py .build/engine/rclone --mount` uses temporary files to check runtime-configuration parsing, WebDAV authentication, ranged reads, read-only protection, log options and the macFUSE mount.
 - On a Mac with macFUSE installed and allowed, you can also run `QUARKFS_TEST_REAL_ENGINE_PATH="$PWD/.build/engine/rclone" QUARKFS_TEST_BUSY_FIRST=1 "Scripts/04 检查应用行为.command"`. It mounts temporary local files with the real engine through AppModel and checks reading, unmounting, remounting, repeated-click exclusion, the single EBUSY retry, and error capture across six quick failures in a row. It does not read a real Quark account, mounts only the temporary folder it created, and tries a normal exit first on failure.
 - GitHub CI runs the account-free regression checks and compiles the Apple Silicon build.

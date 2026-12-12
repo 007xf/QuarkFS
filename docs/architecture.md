@@ -1,4 +1,13 @@
-# Architecture and verification (1.3.0)
+# Architecture and verification (2.0.0)
+## 2.0.0: control-plane changes
+
+The dashboard presents two independent states: Finder mount and authenticated local WebDAV. Joining a folder and reading media still go through the same pinned Go engine as 1.3.0. The Swift control process owns status, orchestration and cancellation; it does not proxy media bytes.
+
+* **Finder.** A serial `MountTableProbe` moves the mount command off the main actor. Only overlapping, same-generation preflight checks can share work. The command has a 15-second cap, and the 30-second confirmation budget includes time spent waiting for a probe. Cancellation and late replies cannot update a newer operation. An incomplete mount table is unknown, not proof of an empty path. Cleanup checks ownership again and validates the pinned cache directory before removal.
+* **WebDAV.** Before the listener is bound, `WebDAVReadiness` checks ownership again after 20, 30, 60 and 120 ms, then every 150 ms. These shorter delays do not send more HTTP requests. Binding has a 10-second budget; the health phase gets a separate 22 seconds. Verify ownership before and after the authenticated Depth:1 probe, accept only a successful listing of the intended root, and do not replay a rejected request.
+* **Player handoff.** The existing service record is only a hint. Keep the same address, credentials, single-stream hint, PID/start checks and byte-range contract. A quicker local start is not a change in network bandwidth or provider policy.
+* **Release.** The archive check validates a supplied SHA-256, extracts regular files in isolation, checks architecture, deployment target, signatures, bundled notices and version, and can exercise the known engine against local files. It is not Apple notarization.
+
 ## Dependency map: before and after
 Before: SwiftUI/AppKit → MainActor AppModel → Swift core (process, cache, settings, update, credentials) → separate native filesystem engine. Finder → macFUSE → engine, or player → authenticated loopback WebDAV → engine. Only the engine reads media from the service.
 
@@ -36,5 +45,7 @@ Use an isolated writable checkout and test home. Do not mount the user's drive o
 2. `swift run --disable-sandbox --build-system native QuarkFSSmokeTests`; focused options: `--identity-only`, `--process-only`, `--interop-only`, `--cache-policy-only`.
 3. `zsh "Scripts/04 检查应用行为.command"` (use `--login-only` or `--diagnostics-only` to isolate a failure; `--diagnostics-metrics` prints measured activity). Then `zsh "Scripts/06 检查单实例.command"` and `zsh Tests/QuarkFSCoreTests/ScriptChecks.zsh`.
 4. `zsh "Scripts/03 生成发布包.command"` builds the pinned engine and runs the app packaging gates. Verify the ZIP's separately generated checksum, extract into a new directory and run `codesign --verify --deep --strict` plus `python3 Tests/QuarkFSCoreTests/ReleaseContractChecks.py /path/to/QuarkFS.app`. Test the packaged engine using `python3 Tests/QuarkFSCoreTests/EngineIntegration.py /path/to/QuarkFS.app/Contents/Resources/Engine/rclone` (synthetic local files).
-5. Benchmark cold and warm states separately. Local service timing and HTTP body size are not cloud transfer speed. An ad hoc signature is not Developer ID/notarization.
+5. Run `zsh "Scripts/04 检查应用行为.command" --mount-deadline` for the real-clock deadline case. The default behavior suite already covers mount races, path changes and the heartbeat check. The core interop tests exercise the WebDAV readiness clock and cancellation.
+6. Run `python3 -I -B Tests/QuarkFSCoreTests/ReleaseArchiveChecks.py /path/to/QuarkFS-2.0.0-macOS-arm64.zip "$ZIP_SHA256" --exercise-engine "$ENGINE_SHA256"` using trusted release and engine digests. Omit the last two arguments for a static check without running the engine.
+7. Benchmark cold and warm states separately. Local service timing and HTTP body size are not cloud transfer speed. An ad hoc signature is not Developer ID/notarization.
 See [ADR 0001](decisions/0001-keep-native-control-and-engine.md), [ADR 0002](decisions/0002-bound-provider-media-reads.md) and [engine provenance](ENGINE-PROFILE.md).

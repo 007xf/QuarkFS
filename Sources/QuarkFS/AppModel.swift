@@ -58,6 +58,8 @@ struct PreflightState: Sendable {
 /// them to exercise busy or unreadable mounts without macFUSE.
 struct SystemServices: Sendable {
     var mountTable = URL(fileURLWithPath: "/sbin/mount")
+    var mountRead: MountTableProbe.Read?
+    var confirmationBudget: Duration = .seconds(30)
     var unmount = URL(fileURLWithPath: "/sbin/umount")
     var macFUSEStatus: @Sendable () -> (installed: Bool, ready: Bool) = {
         (EngineLocator.isMacFUSEInstalled, EngineLocator.isMacFUSEReady)
@@ -68,7 +70,17 @@ struct SystemServices: Sendable {
 
 @MainActor
 final class AppModel: ObservableObject {
-    @Published var settings: AppSettings
+    @Published var settings: AppSettings {
+        didSet {
+            // Even A → B → A must invalidate a read that started for the first A.
+            if settings.mountPath != oldValue.mountPath {
+                invalidateMountWork()
+                if status == .mounting {
+                    status = engineProcess == nil ? .notMounted : .failed("挂载位置已变更，请重新检查")
+                }
+            }
+        }
+    }
     @Published private(set) var status: MountStatus = .notMounted
     @Published private(set) var preflight = PreflightState()
     @Published private(set) var cacheBytes: Int64 = 0
@@ -84,7 +96,9 @@ final class AppModel: ObservableObject {
     @Published private(set) var infuseBridgeRunning = false
     @Published private(set) var infuseBridgeActive = false
     @Published private(set) var hasActiveMount = false
-    @Published private(set) var isBusy = false
+    @Published private var operationBusy = false
+    @Published private var finishingMount = false
+    var isBusy: Bool { operationBusy || finishingMount }
     @Published private(set) var isChecking = false
     @Published private(set) var infuseBridgeDetail = "尚未运行"
     @Published private(set) var bridgeCacheCleanupIssue: String?
@@ -117,6 +131,7 @@ final class AppModel: ObservableObject {
 
     private let credentialStore: any CredentialStoring
     private let system: SystemServices
+    private let mountProbe: MountTableProbe
     private let defaults: UserDefaults
     private let openURL: @MainActor (URL) -> Void
     private let updateClock: () -> Date
@@ -131,9 +146,8 @@ final class AppModel: ObservableObject {
     private var wakeObserver: NSObjectProtocol?
     private var previousCacheProfile: CacheProfile
     private var engineProcess: Process?
-    /// A mount engine that unmount or quit is stopping on purpose. Its
-    /// termination can be handled after that operation has already finished.
-    private var intentionallyStoppedEngine: Process?
+    private var ownedMountCache: SafeCacheManager.PinnedRoot?
+    private var preserveReplacedCache = false
     private var infuseBridgeProcess: Process?
     /// A deliberate stop and the termination handler share one stop operation.
     private var bridgeStopTask: Task<Bool, Never>?
@@ -150,8 +164,52 @@ final class AppModel: ObservableObject {
     private var infuseBridgeSettings: AppSettings?
     private var cachedObscuredCookie: String?
     private var hasBootstrapped = false
+    private var quitGeneration: UInt64 = 0
     private var isShuttingDown = false
-    private var preflightRevision = 0
+    private struct MountScope: Equatable {
+        let path: String
+        let generation: UInt64
+        let engine: ObjectIdentifier?
+        let shuttingDown: Bool
+    }
+    private var mountGeneration: UInt64 = 0
+    private var mountConfirmation: Task<Void, Never>?
+    private var preflightRevision: UInt64 = 0
+    private var pendingPreflight: Task<(PreflightState, MountPresence), Never>?
+    private var preflightWaiters = Set<UUID>()
+    private var mountScope: MountScope {
+        let target = activeMountPath ?? settings.mountPath
+        return MountScope(
+            path: URL(fileURLWithPath: (target as NSString).expandingTildeInPath, isDirectory: true).standardized.path,
+            generation: mountGeneration, engine: engineProcess.map(ObjectIdentifier.init), shuttingDown: isShuttingDown
+        )
+    }
+
+    private func invalidateMountWork() {
+        mountGeneration &+= 1
+        mountConfirmation?.cancel()
+        mountConfirmation = nil
+        mountRetryTask?.cancel()
+        mountRetryTask = nil
+        invalidatePreflight()
+    }
+
+    private func invalidatePreflight() {
+        preflightWaiters.removeAll()
+        pendingPreflight?.cancel()
+        pendingPreflight = nil
+        isChecking = false
+    }
+
+    /// A nil result belongs to a superseded operation. Unknown is an actual
+    /// observation failure for the current operation; neither authorizes work.
+    private func inspectMount(_ scope: MountScope) async -> MountPresence? {
+        guard scope == mountScope, !Task.isCancelled else { return nil }
+        let result = await mountProbe.presence(at: scope.path)
+        guard scope == mountScope, !Task.isCancelled else { return nil }
+        return result
+    }
+
     private let settingsKey = "QuarkFS.settings.v1"
     private let bridgeCacheCleanupKey = "QuarkFS.bridgeCacheCleanupPending"
     private let shortcutsKey = "QuarkFS.shortcuts.v1"
@@ -163,7 +221,7 @@ final class AppModel: ObservableObject {
     }
 
     var mountOperationInProgress: Bool {
-        status == .mounting || status == .unmounting || (engineProcess?.isRunning == true && !hasActiveMount)
+        finishingMount || status == .mounting || status == .unmounting || (engineProcess != nil && !hasActiveMount)
     }
 
     var shouldOfferUnmount: Bool {
@@ -192,6 +250,7 @@ final class AppModel: ObservableObject {
     ) {
         self.credentialStore = credentialStore
         self.system = system
+        mountProbe = MountTableProbe(tool: system.mountTable, read: system.mountRead)
         self.defaults = defaults
         self.paths = paths
         self.runningVersion = runningVersion
@@ -323,6 +382,7 @@ final class AppModel: ObservableObject {
     func bootstrap() async {
         guard !hasBootstrapped else { return }
         hasBootstrapped = true
+        let lifetime = quitGeneration
         do {
             try paths.prepare()
         } catch {
@@ -333,8 +393,10 @@ final class AppModel: ObservableObject {
         // writes the config again, so a leftover copy or temp file is never needed.
         RuntimeConfiguration.remove(at: paths.runtimeConfig)
         await refreshPreflight()
+        guard !Task.isCancelled, !isShuttingDown, lifetime == quitGeneration else { return }
         refreshCacheUsage()
         await restartInfuseBridge()
+        guard !Task.isCancelled, !isShuttingDown, lifetime == quitGeneration else { return }
         startAutomaticUpdateSchedule()
     }
 
@@ -509,8 +571,8 @@ final class AppModel: ObservableObject {
         if shouldRestartBridge {
             await restartInfuseBridge()
         } else if switchedToZeroResidual, !isBusy, !isShuttingDown {
-            isBusy = true
-            defer { isBusy = false }
+            operationBusy = true
+            defer { operationBusy = false }
             if await stopInfuseBridge() {
                 _ = await recoverPreviousInfuseBridge()
             }
@@ -523,40 +585,76 @@ final class AppModel: ObservableObject {
     }
 
     func refreshPreflight() async {
-        preflightRevision += 1
-        let revision = preflightRevision
-        isChecking = true
-        let mountPath = activeMountPath ?? settings.mountPath
-        let support = paths.supportDirectory
-        let store = credentialStore
-        let system = system
-        let snapshot = await Task.detached {
-            var result = PreflightState()
-            result.engine = EngineLocator.inspect(EngineLocator.locate())
-            let macFUSE = system.macFUSEStatus()
-            result.macFUSEInstalled = macFUSE.installed
-            result.macFUSEReady = macFUSE.ready
-            result.hasCredential = (try? store.contains()) == true
-            let mounts = try? ProcessRunner.run(executable: system.mountTable, arguments: [])
-            if mounts?.status != 0 {
-                result.mountDirectoryProblem = "无法读取系统挂载状态，请重新检查；挂载和缓存清理已暂停"
-            } else if MountDetector.presence(output: mounts?.standardOutput ?? "", path: mountPath) == .quark {
-                result.mountDirectoryReady = true
-            } else {
-                do {
-                    _ = try MountDirectory.validate(path: mountPath, supportDirectory: support)
-                    result.mountDirectoryReady = true
-                } catch {
-                    result.mountDirectoryProblem = error.localizedDescription
+        guard !operationBusy else { return }
+        _ = await checkPreflight()
+    }
+
+    private func checkPreflight() async -> MountPresence? {
+        guard !Task.isCancelled, !isShuttingDown, !finishingMount else { return nil }
+        let scope = mountScope
+        let reportMount = status != .mounting && status != .unmounting
+        let job: Task<(PreflightState, MountPresence), Never>
+        if let pendingPreflight {
+            job = pendingPreflight
+        } else {
+            let support = paths.supportDirectory
+            let rawPath = activeMountPath ?? settings.mountPath
+            let store = credentialStore
+            let system = system
+            let probe = mountProbe
+            job = Task.detached {
+                var result = PreflightState()
+                result.engine = EngineLocator.inspect(EngineLocator.locate())
+                let macFUSE = system.macFUSEStatus()
+                result.macFUSEInstalled = macFUSE.installed
+                result.macFUSEReady = macFUSE.ready
+                result.hasCredential = (try? store.contains()) == true
+                let presence = await probe.presence(at: scope.path)
+                switch presence {
+                case .quark: result.mountDirectoryReady = true
+                case .unknown: result.mountDirectoryProblem = "无法读取系统挂载状态，请重新检查；挂载和缓存清理已暂停"
+                case .conflict: result.mountDirectoryProblem = "挂载位置被其他磁盘占用，请更换目录"
+                case .none:
+                    do {
+                        _ = try MountDirectory.validate(path: rawPath, supportDirectory: support)
+                        result.mountDirectoryReady = true
+                    } catch {
+                        result.mountDirectoryProblem = error.localizedDescription
+                    }
                 }
+                result.hasCompletedCheck = true
+                return (result, presence)
             }
-            result.hasCompletedCheck = true
-            return result
-        }.value
-        guard revision == preflightRevision else { return }
+            preflightRevision &+= 1
+            pendingPreflight = job
+            isChecking = true
+        }
+        let revision = preflightRevision
+        let waiter = UUID()
+        preflightWaiters.insert(waiter)
+        let (snapshot, presence) = await withTaskCancellationHandler {
+            await job.value
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self, self.pendingPreflight == job else { return }
+                self.preflightWaiters.remove(waiter)
+                if self.preflightWaiters.isEmpty { self.invalidatePreflight() }
+            }
+        }
+        preflightWaiters.remove(waiter)
+        guard revision == preflightRevision, scope == mountScope, !job.isCancelled else { return nil }
+        if pendingPreflight == job {
+            pendingPreflight = nil
+            isChecking = false
+        }
+        guard !Task.isCancelled, pendingPreflight == nil else { return nil }
         preflight = snapshot
-        isChecking = false
-        refreshMountStatus()
+        // Confirmation, unmount and cleanup each own their own state. A
+        // manual refresh must not overwrite an operation while it is suspended.
+        if reportMount, status != .mounting, status != .unmounting, !finishingMount {
+            publishMountStatus(presence, at: scope.path)
+        }
+        return presence
     }
 
     func applyMountPath(_ path: String) async {
@@ -564,7 +662,9 @@ final class AppModel: ObservableObject {
         do {
             let url = try MountDirectory.validate(path: path, supportDirectory: paths.supportDirectory)
             settings.mountPath = url.path
+            let scope = mountScope
             await persistSettings()
+            guard scope == mountScope, !Task.isCancelled else { return }
             status = .notMounted
             await refreshPreflight()
         } catch {
@@ -658,8 +758,8 @@ final class AppModel: ObservableObject {
 
     func disconnectInfuseBridge() async {
         guard !isBusy, !isShuttingDown else { return }
-        isBusy = true
-        defer { isBusy = false }
+        operationBusy = true
+        defer { operationBusy = false }
         _ = await stopInfuseBridge()
     }
 
@@ -697,8 +797,8 @@ final class AppModel: ObservableObject {
             appendLog("登录信息尚未保存：\(reason)")
             return false
         }
-        isBusy = true
-        defer { isBusy = false }
+        operationBusy = true
+        defer { operationBusy = false }
         let wasRunning = infuseBridgeRunning
         // Dismissing the sheet cancels the QR task, but it must not cancel
         // restoration of the old account or startup of a committed new one.
@@ -716,6 +816,7 @@ final class AppModel: ObservableObject {
                 return false
             }
             try credentialStore.save(cookie)
+            invalidatePreflight()
             cachedObscuredCookie = nil
             cookieInput = ""
             showingLogin = false
@@ -735,31 +836,28 @@ final class AppModel: ObservableObject {
             status = .failed("请先卸载 Quark")
             return
         }
-        isBusy = true
-        defer { isBusy = false }
+        operationBusy = true
+        defer { operationBusy = false }
         do {
             guard await stopInfuseBridge() else { return }
             try credentialStore.delete()
+            invalidatePreflight()
             cachedObscuredCookie = nil
             RuntimeConfiguration.remove(at: paths.runtimeConfig)
             appendLog("已从钥匙串删除夸克登录信息")
-            await refreshPreflight()
+            _ = await checkPreflight()
         } catch {
             status = .failed(error.localizedDescription)
         }
     }
 
     func mount(retryBusyMount: Bool = true) async {
-        guard !mountOperationInProgress, !hasActiveMount, !isBusy, !isChecking else { return }
-        isBusy = true
-        defer { isBusy = false }
-        await refreshPreflight()
-        if hasActiveMount { return }
-        let presence = mountPresence(at: settings.mountPath)
-        guard presence == .none else {
-            refreshMountStatus()
-            return
-        }
+        guard !mountOperationInProgress, !hasActiveMount, !isBusy, !isChecking,
+              !isShuttingDown, engineProcess == nil, !Task.isCancelled else { return }
+        operationBusy = true
+        defer { operationBusy = false }
+        invalidateMountWork()
+        guard let presence = await checkPreflight(), presence == .none, !hasActiveMount else { return }
         guard preflight.ready,
               let enginePath = preflight.engine.path,
               let command = preflight.engine.mountCommand else {
@@ -772,7 +870,19 @@ final class AppModel: ObservableObject {
             let mountSettings = settings
             let mountPath = mountSettings.mountPath
             let engine = URL(fileURLWithPath: enginePath)
+            let scope = mountScope
             try await prepareRuntimeConfig(engine: engine)
+            let manager = SafeCacheManager(cacheRoot: paths.mountCacheDirectory, allowedParent: paths.supportDirectory)
+            let cache = try await Task.detached { try manager.pinExistingRoot() }.value
+            // Configuration may suspend for credential preparation. An earlier
+            // preflight cannot authorize occupying a path after that suspension.
+            let latest = await inspectMount(scope)
+            guard latest == MountPresence.none else {
+                if let latest { publishMountStatus(latest, at: scope.path) }
+                if infuseBridgeProcess == nil { RuntimeConfiguration.remove(at: paths.runtimeConfig) }
+                return
+            }
+            try cache.validate()
             let plan = MountPlanBuilder.make(settings: mountSettings, paths: paths, command: command)
             let process = Process()
             let stdout = Pipe()
@@ -794,13 +904,17 @@ final class AppModel: ObservableObject {
                 DispatchQueue.global().async {
                     _ = readers.wait(timeout: .now() + 2)
                     Task { @MainActor [weak self] in
-                        self?.handleTermination(process: terminated, status: terminated.terminationStatus)
+                        await self?.handleTermination(process: terminated, status: terminated.terminationStatus)
                     }
                 }
             }
 
             try process.run()
+            let deadline = ContinuousClock.now.advanced(by: system.confirmationBudget)
+            invalidateMountWork()
             engineProcess = process
+            ownedMountCache = cache
+            preserveReplacedCache = false
             activeMountPath = mountPath
             outputPipe = stdout
             errorPipe = stderr
@@ -832,118 +946,145 @@ final class AppModel: ObservableObject {
                 }
             }
 
-            Task {
-                await self.confirmMount(process: process, path: mountPath, openFinder: mountSettings.openFinderAfterMount)
+            let owner = mountScope
+            mountConfirmation = Task { [weak self] in
+                await self?.confirmMount(process: process, scope: owner,
+                                         openFinder: mountSettings.openFinderAfterMount, deadline: deadline)
             }
         } catch {
+            if infuseBridgeProcess == nil, engineProcess == nil { RuntimeConfiguration.remove(at: paths.runtimeConfig) }
             status = .failed(error.localizedDescription)
             appendLog("挂载失败：\(error.localizedDescription)")
         }
     }
 
     func unmount() {
-        guard status != .unmounting, !isBusy else { return }
-        mountRetryTask?.cancel()
-        mountRetryTask = nil
-        let process = engineProcess
-        let mountPath = activeMountPath ?? settings.mountPath
-        let presence = mountPresence(at: mountPath)
-        guard presence != .unknown else {
-            mountStateKnown = false
-            status = .failed("无法读取系统挂载状态，已保留文件系统引擎，请重新检查")
-            return
-        }
-        guard presence != .conflict else {
-            hasActiveMount = false
-            status = .failed("挂载位置被其他磁盘占用，QuarkFS 不会卸载它")
-            appendLog("拒绝卸载：挂载位置不是 Quark macFUSE 磁盘")
-            return
-        }
-        guard process != nil || presence == .quark else {
-            activeMountPath = nil
-            hasActiveMount = false
-            mountNeedsRecovery = false
-            status = .notMounted
-            return
-        }
+        guard !isBusy, !isShuttingDown else { return }
+        // Claim the transition synchronously. A second click must not launch
+        // another command or a new engine while this one is suspended.
+        finishingMount = true
+        invalidateMountWork()
+        let scope = mountScope
         status = .unmounting
-        isBusy = true
         appendLog("正在卸载 Quark")
-
-        let unmountTool = system.unmount
-        Task { @MainActor [weak self, mountPath, process, presence, unmountTool] in
-            guard let self else { return }
-            defer { self.isBusy = false }
-            if presence == .quark {
-                let result = await Task.detached {
-                    try? ProcessRunner.run(
-                        executable: unmountTool,
-                        arguments: [mountPath], timeout: 8
-                    )
-                }.value
-                // An exit code alone does not establish that the mount is gone.
-                let remaining = self.mountPresence(at: mountPath)
-                guard remaining == .none else {
-                    self.hasActiveMount = remaining == .quark
-                    self.mountStateKnown = remaining != .unknown
-                    let detail = result?.standardError.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    self.status = .failed(remaining == .unknown
-                        ? "无法确认卸载结果，已保留文件系统引擎，请重新检查"
-                        : "卸载未完成，请关闭正在使用磁盘的窗口或播放器后重试")
-                    self.appendLog(detail.isEmpty ? "卸载未完成，已保留文件系统引擎" : "卸载未完成：\(detail)")
-                    return
-                }
-            }
-            // From here the engine's exit is the requested outcome.
-            if let process { self.intentionallyStoppedEngine = process }
-            if let process, process.isRunning {
-                guard await ProcessRunner.stop(process) else {
-                    // The engine keeps running, so a later exit is not the requested one.
-                    self.intentionallyStoppedEngine = nil
-                    self.status = .failed("文件系统引擎尚未停止，请稍后重试")
-                    return
-                }
-            }
-            let finalPresence = self.mountPresence(at: mountPath)
-            guard finalPresence == .none else {
-                self.mountStateKnown = finalPresence != .unknown
-                self.hasActiveMount = finalPresence == .quark
-                self.mountNeedsRecovery = finalPresence == .quark
-                self.status = .failed("引擎已停止，但挂载状态仍需处理；请重新检查后安全卸载")
-                return
-            }
-            self.activeMountPath = nil
-            self.hasActiveMount = false
-            self.mountNeedsRecovery = false
-            self.status = .notMounted
-            self.refreshMountStatus()
+        Task { @MainActor in
+            defer { finishingMount = false }
+            _ = await releaseMount(scope, quitting: false)
         }
     }
 
+    /// The unmount or quit transaction owns the current engine's termination
+    /// even if its pipe readers finish later. Never act on an exit code alone.
+    private func releaseMount(_ scope: MountScope, quitting: Bool) async -> Bool {
+        let process = engineProcess
+        defer {
+            if let process, !process.isRunning { retireMount(process) }
+            if status == .unmounting || status == .mounting {
+                mountStateKnown = false
+                status = .failed("挂载状态已变更，请重新检查")
+            }
+        }
+        guard let initial = await inspectMount(scope) else { return false }
+        mountStateKnown = initial != .unknown
+        if initial == .unknown {
+            status = .failed(quitting ? "无法确认系统挂载状态，退出已取消；请重新检查"
+                                      : "无法读取系统挂载状态，已保留文件系统引擎，请重新检查")
+            return false
+        }
+        if initial == .conflict {
+            hasActiveMount = false
+            status = .failed("挂载位置被其他磁盘占用，QuarkFS 不会卸载它")
+            appendLog("拒绝卸载：挂载位置不是 Quark macFUSE 磁盘")
+            guard quitting else { return false }
+            // Quit may stop our own child, but never umount another volume.
+            if process == nil { return true }
+        }
+        if initial == .quark {
+            let tool = system.unmount
+            let result = await Task.detached {
+                try? ProcessRunner.run(executable: tool, arguments: [scope.path], timeout: 8)
+            }.value
+            guard let remaining = await inspectMount(scope) else { return false }
+            guard remaining == .none else {
+                mountStateKnown = remaining != .unknown
+                if mountStateKnown { hasActiveMount = remaining == .quark }
+                let detail: String
+                switch remaining {
+                case .unknown: detail = "无法确认卸载结果，已保留文件系统引擎；请重新检查"
+                case .conflict: detail = "卸载期间目标位置被其他磁盘占用，请重新检查"
+                default: detail = result == nil ? "无法执行卸载命令，请重新检查后安全卸载"
+                    : "卸载未完成，请关闭正在使用磁盘的窗口或播放器后重试"
+                }
+                let message = quitting ? detail + "（退出已取消）" : detail
+                status = .failed(message)
+                appendLog(message)
+                return false
+            }
+        }
+        if let process, process.isRunning {
+            let stopped = await ProcessRunner.stop(process)
+            guard scope == mountScope, !Task.isCancelled else { return false }
+            guard stopped else {
+                status = .failed("文件系统引擎尚未停止，请稍后重试")
+                return false
+            }
+        }
+        guard let remaining = await verifyRelease(scope, clean: process != nil && !quitting) else { return false }
+        mountStateKnown = remaining != .unknown
+        guard remaining == .none else {
+            if mountStateKnown { hasActiveMount = remaining == .quark }
+            mountNeedsRecovery = remaining == .quark
+            if quitting, initial == .conflict, remaining == .conflict { return true }
+            status = .failed("挂载状态仍需处理；请重新检查后安全卸载")
+            return false
+        }
+        hasActiveMount = false
+        activeMountPath = nil
+        mountNeedsRecovery = false
+        status = .notMounted
+        return true
+    }
+
     func clearCache() async {
+        guard !isBusy else { return }
         guard canClearCache else {
             status = .failed("请先卸载，再清理磁盘缓存")
             return
         }
-        isBusy = true
-        defer { isBusy = false }
+        operationBusy = true
+        defer { operationBusy = false }
+        invalidateMountWork()
+        let scope = mountScope
+        guard await canClearAfterProbe(scope) else { return }
         let restartBridge = infuseBridgeProcess?.isRunning == true
         guard await stopInfuseBridge() else { return }
-        do {
-            let manager = SafeCacheManager(
-                cacheRoot: paths.cacheDirectory,
-                allowedParent: paths.supportDirectory
-            )
-            try await Task.detached { try manager.clear() }.value
-            try paths.prepare()
-            defaults.removeObject(forKey: bridgeCacheCleanupKey)
-            bridgeCacheCleanupIssue = nil
-            cacheUsageRefresh.cleared()
-            appendLog("QuarkFS 磁盘缓存已清理")
-        } catch {
-            status = .failed(error.localizedDescription)
+        if await canClearAfterProbe(scope) {
+            do {
+                let paths = paths
+                try await Task.detached(priority: .utility) {
+                    try SafeCacheManager(cacheRoot: paths.cacheDirectory, allowedParent: paths.supportDirectory).clear()
+                    try paths.prepare()
+                }.value
+                defaults.removeObject(forKey: bridgeCacheCleanupKey)
+                bridgeCacheCleanupIssue = nil
+                preserveReplacedCache = false
+                cacheUsageRefresh.cleared()
+                appendLog("QuarkFS 磁盘缓存已清理")
+            } catch {
+                status = .failed(error.localizedDescription)
+            }
         }
-        if restartBridge { await startInfuseBridge() }
+        if restartBridge { await Task { @MainActor in await self.startInfuseBridge() }.value }
+    }
+
+    private func canClearAfterProbe(_ scope: MountScope) async -> Bool {
+        guard engineProcess == nil, let presence = await inspectMount(scope) else { return false }
+        publishMountStatus(presence, at: scope.path)
+        guard presence == .none else {
+            appendLog("挂载位置仍在使用或无法确认，已保留磁盘缓存")
+            return false
+        }
+        return true
     }
 
     func refreshCacheUsage() {
@@ -960,8 +1101,8 @@ final class AppModel: ObservableObject {
 
     func restartInfuseBridge() async {
         guard !isBusy, !isShuttingDown else { return }
-        isBusy = true
-        defer { isBusy = false }
+        operationBusy = true
+        defer { operationBusy = false }
         guard await stopInfuseBridge() else { return }
         await startInfuseBridge()
     }
@@ -970,7 +1111,15 @@ final class AppModel: ObservableObject {
         guard infuseBridgeProcess?.isRunning != true else { return }
         guard await recoverPreviousInfuseBridge() else { return }
 
-        await refreshPreflight()
+        // WebDAV requires the current engine and login, not a working Finder
+        // mount table. In particular, don't repeat bootstrap's mount read here.
+        let store = credentialStore
+        let (inspection, signedIn) = await Task.detached {
+            (EngineLocator.inspect(EngineLocator.locate()), (try? store.contains()) == true)
+        }.value
+        guard !isShuttingDown, !Task.isCancelled else { return }
+        preflight.engine = inspection
+        preflight.hasCredential = signedIn
         guard preflight.hasCredential,
               preflight.engine.isQuarkCapable,
               let enginePath = preflight.engine.path else {
@@ -1007,6 +1156,7 @@ final class AppModel: ObservableObject {
                 }
             }
 
+            guard !Task.isCancelled, !isShuttingDown, settings.infusePort == bridgeSettings.infusePort else { return }
             try process.run()
             infuseBridgeProcess = process
             infuseBridgeActive = true
@@ -1041,56 +1191,55 @@ final class AppModel: ObservableObject {
             let configuration = URLSessionConfiguration.ephemeral
             configuration.connectionProxyDictionary = [:]
             let session = URLSession(configuration: configuration)
-            defer { session.invalidateAndCancel() }
-            // Connection refusals return immediately. Use a monotonic startup budget,
-            // not an attempt count that gives a cold engine only ~2 seconds to bind.
-            func ownsListener() async -> Bool {
-                // Large FD tables should not be walked on the UI thread.
-                let owns = await Task.detached {
-                    record.ownsLoopbackListener(port: bridgeSettings.infusePort)
-                }.value
-                return owns && infuseBridgeProcess === process && process.isRunning && !Task.isCancelled
+            var expiry: Task<Void, Never>?
+            defer {
+                expiry?.cancel()
+                session.invalidateAndCancel()
             }
-            let clock = ContinuousClock()
-            let bindDeadline = clock.now.advanced(by: .seconds(10))
-            var healthDeadline: ContinuousClock.Instant?
-            while clock.now < (healthDeadline ?? bindDeadline), !Task.isCancelled {
-                guard infuseBridgeProcess === process, process.isRunning else { return }
-                // Do not send credentials until the exact recorded PID/start time owns
-                // this listening socket. A connect/port-available test cannot prove that.
-                if await ownsListener() {
-                    if healthDeadline == nil {
-                        // Preserve the previous allowance for a bound but slow upstream:
-                        // ten two-second HTTP attempts plus the retry intervals.
-                        healthDeadline = clock.now.advanced(by: .seconds(22))
+            func isCurrent() -> Bool {
+                infuseBridgeProcess === process && process.isRunning && bridgeStopTask == nil
+                    && !isShuttingDown && settings.infusePort == bridgeSettings.infusePort
+            }
+            let result = await WebDAVReadiness.wait(
+                isCurrent: isCurrent,
+                ownsListener: {
+                    // Scan only the recorded PID/start time, off the UI thread.
+                    await Task.detached {
+                        record.ownsLoopbackListener(port: bridgeSettings.infusePort)
+                    }.value
+                },
+                check: { deadline in
+                    // URLRequest's inactivity timeout alone doesn't bound a trickling
+                    // body. One timer covers this session, including all its retries.
+                    if expiry == nil {
+                        expiry = Task {
+                            do { try await Task.sleep(until: deadline, clock: .continuous) }
+                            catch { return }
+                            session.invalidateAndCancel()
+                        }
                     }
-                    let health = await WebDAVHealth.check(
+                    return await WebDAVHealth.check(
                         url: URL(string: "http://127.0.0.1:\(bridgeSettings.infusePort)/")!, session: session,
                         authorization: credentials.authorization
                     )
-                    guard infuseBridgeProcess === process, process.isRunning, !Task.isCancelled else { break }
-                    if await ownsListener() {
-                        if health == .ready {
-                            infuseBridgeRunning = true
-                            infuseBridgeDetail = "已就绪 · 127.0.0.1:\(bridgeSettings.infusePort)"
-                            appendLog("Infuse 本机连接已通过目录读取检查")
-                            return
-                        }
-                        if case .failed(let detail) = health {
-                            guard await stopInfuseBridge() else { return }
-                            infuseBridgeDetail = detail
-                            appendLog(detail)
-                            return
-                        }
-                    }
                 }
-                do { try await Task.sleep(for: .milliseconds(150)) } catch { break }
+            )
+            guard infuseBridgeProcess === process, process.isRunning, bridgeStopTask == nil else { return }
+            let detail: String
+            switch isCurrent() && !Task.isCancelled ? result : .cancelled {
+            case .ready:
+                infuseBridgeRunning = true
+                infuseBridgeDetail = "已就绪 · 127.0.0.1:\(bridgeSettings.infusePort)"
+                appendLog("Infuse 本机连接已通过目录读取检查")
+                return
+            case .failed(let reason): detail = reason
+            case .cancelled: detail = "本机连接启动已取消"
+            case .bindTimeout: detail = "无法确认本机引擎已监听 \(bridgeSettings.infusePort) 端口，已停止连接，请检查端口后重试"
+            case .healthTimeout: detail = "启动超时，请检查 \(bridgeSettings.infusePort) 端口和夸克登录状态后重试"
             }
-            guard infuseBridgeProcess === process, process.isRunning, await stopInfuseBridge() else { return }
-            infuseBridgeDetail = Task.isCancelled ? "本机连接启动已取消"
-                : (healthDeadline == nil ? "无法确认本机引擎已监听 \(bridgeSettings.infusePort) 端口，已停止连接，请检查端口后重试"
-                   : "启动超时，请检查 \(bridgeSettings.infusePort) 端口和夸克登录状态后重试")
-            appendLog(infuseBridgeDetail)
+            guard await stopInfuseBridge(), infuseBridgeProcess == nil else { return }
+            infuseBridgeDetail = detail
+            appendLog(detail)
         } catch {
             infuseBridgeRunning = false
             infuseBridgeDetail = "启动失败：\(error.localizedDescription)"
@@ -1225,207 +1374,205 @@ final class AppModel: ObservableObject {
             appendLog("操作正在进行，请完成后再退出")
             return false
         }
+        guard !Task.isCancelled else { return false }
         isShuttingDown = true
-        isBusy = true
-        mountRetryTask?.cancel()
-        mountRetryTask = nil
-        defer { isBusy = false; isShuttingDown = false }
-        // The WebDAV bridge is independent of the mount. Stop it only once the
-        // quit can no longer be cancelled by the mount, so a cancelled quit
-        // keeps Infuse playing.
-        let mountPath = activeMountPath ?? settings.mountPath
-        let presence = mountPresence(at: mountPath)
-        guard presence != .unknown else {
-            status = .failed("无法确认系统挂载状态，退出已取消；请重新检查")
-            return false
-        }
-        if presence == .quark {
-            let unmountTool = system.unmount
-            let result = await Task.detached {
-                try? ProcessRunner.run(executable: unmountTool, arguments: [mountPath], timeout: 8)
-            }.value
-            // The disk may have already been released by Finder or the engine.
-            // Only the mount table decides whether proceeding is safe, not an exit code.
-            let remaining = mountPresence(at: mountPath)
-            guard remaining == .none else {
-                mountStateKnown = remaining != .unknown
-                if remaining != .unknown { hasActiveMount = remaining == .quark }
-                let detail: String
-                switch remaining {
-                case .unknown: detail = "无法确认卸载结果，退出已取消；请重新检查"
-                case .conflict: detail = "卸载期间目标位置被其他磁盘占用，退出已取消；请重新检查"
-                default: detail = result == nil ? "无法执行卸载命令，退出已取消；请重新检查后安全卸载"
-                    : "磁盘未能卸载，退出已取消；请关闭播放器后重试"
-                }
-                status = .failed(detail)
-                appendLog(detail)
-                return false
-            }
-        }
-
-        if let process = engineProcess, process.isRunning {
-            intentionallyStoppedEngine = process
-            guard await ProcessRunner.stop(process) else {
-                intentionallyStoppedEngine = nil
-                return false
-            }
-        }
-        // A mount can finish between the first presence check and stopping a
-        // starting engine. Do not exit or clear its cache on stale evidence.
-        let finalPresence = mountPresence(at: mountPath)
-        guard finalPresence == .none || finalPresence == .conflict else {
-            mountStateKnown = finalPresence != .unknown
-            hasActiveMount = finalPresence == .quark
-            mountNeedsRecovery = finalPresence == .quark
-            status = .failed("挂载状态仍需处理，退出已取消；请重新检查后安全卸载")
-            return false
-        }
+        operationBusy = true
+        invalidateMountWork()
+        defer { operationBusy = false; isShuttingDown = false }
+        // A refused quit must leave an independent player connection running.
+        let ownedCache = ownedMountCache
+        guard await releaseMount(mountScope, quitting: true) else { return false }
+        let scope = mountScope
+        let restartBridge = infuseBridgeProcess?.isRunning == true
         guard await stopInfuseBridge() else { return false }
-        RuntimeConfiguration.remove(at: paths.runtimeConfig)
-        // Keep the existing quit policy for the app's whole cache, separate
-        // from the zero-residual WebDAV cleanup when its engine stops.
-        if settings.profile == .zeroResidual || settings.autoCleanup {
-            let manager = SafeCacheManager(cacheRoot: paths.cacheDirectory, allowedParent: paths.supportDirectory)
-            try? await Task.detached { try manager.clear() }.value
+        if !preserveReplacedCache, settings.profile == .zeroResidual || settings.autoCleanup {
+            // Stopping WebDAV can suspend. Only a fresh observation can
+            // authorize clearing both caches after the stop.
+            let latest = await inspectMount(scope)
+            if latest == MountPresence.none {
+                let manager = SafeCacheManager(cacheRoot: paths.cacheDirectory, allowedParent: paths.supportDirectory)
+                do {
+                    try await Task.detached(priority: .utility) {
+                        try ownedCache?.validate()
+                        try manager.clear()
+                    }.value
+                } catch { appendLog("退出时未能清理磁盘缓存：\(error.localizedDescription)") }
+            } else if latest != .conflict {
+                if let latest { publishMountStatus(latest, at: scope.path) }
+                appendLog("挂载状态已变更或无法确认，已保留缓存并取消退出")
+                isShuttingDown = false
+                if restartBridge { await Task { @MainActor in await self.startInfuseBridge() }.value }
+                return false
+            }
         }
+        RuntimeConfiguration.remove(at: paths.runtimeConfig)
+        quitGeneration &+= 1
         stopAutomaticUpdateSchedule()
         return true
     }
 
-    private func confirmMount(process: Process, path: String, openFinder: Bool) async {
-        for _ in 0..<120 {
-            try? await Task.sleep(for: .milliseconds(250))
-            guard engineProcess === process, process.isRunning, status == .mounting else { return }
-            switch mountPresence(at: path) {
+    private func confirmMount(process: Process, scope: MountScope, openFinder: Bool,
+                              deadline: ContinuousClock.Instant) async {
+        let clock = ContinuousClock()
+        func current() -> Bool {
+            !Task.isCancelled && scope == mountScope && engineProcess === process
+                && process.isRunning && status == .mounting
+        }
+        // Reserve headroom for a final, bounded read rather than starting a
+        // 15-second command at t=30. A slow last command is *not* a negative.
+        let lastRead = deadline.advanced(by: .milliseconds(-50))
+        while current(), clock.now < deadline {
+            let next = min(clock.now.advanced(by: .milliseconds(250)), lastRead)
+            do { try await clock.sleep(until: next) } catch { return }
+            guard current() else { return }
+            let presence = await mountProbe.presence(at: scope.path, until: deadline)
+            guard current() else { return }
+            guard clock.now < deadline else { break }
+            switch presence {
             case .unknown:
-                // A transient mount-table read failure must not be treated as
-                // success or trigger cleanup of a possibly active filesystem.
-                continue
+                mountStateKnown = false
+                if next < lastRead { continue }
             case .quark:
+                mountStateKnown = true
                 hasActiveMount = true
-                activeMountPath = path
                 status = .mounted
                 appendLog("Quark 已作为本地磁盘挂载")
-                if openFinder {
-                    NSWorkspace.shared.open(URL(fileURLWithPath: path))
-                }
+                if openFinder { openURL(URL(fileURLWithPath: scope.path, isDirectory: true)) }
                 return
             case .conflict:
                 hasActiveMount = false
                 status = .failed("挂载位置被其他磁盘占用，请更换目录")
                 appendLog("挂载失败：目标位置被非 Quark 磁盘占用")
-                if process.isRunning { process.terminate() }
+                process.terminate()
                 return
             case .none:
-                continue
+                if next < lastRead { continue }
+                mountStateKnown = true
+                status = .failed("挂载未在 30 秒内完成，请查看运行记录")
+                appendLog("挂载超时，正在停止未完成的文件系统引擎")
+                _ = await ProcessRunner.stop(process)
+                return
             }
+            break
         }
-
-        guard engineProcess === process, process.isRunning, status == .mounting else { return }
-        let presence = mountPresence(at: path)
-        if presence == .quark {
-            hasActiveMount = true
-            activeMountPath = path
-            status = .mounted
-            appendLog("Quark 已作为本地磁盘挂载")
-            if openFinder { NSWorkspace.shared.open(URL(fileURLWithPath: path)) }
-            return
-        }
-        guard presence == .none else {
-            mountStateKnown = presence != .unknown
-            status = .failed("无法确认挂载是否完成，已保留文件系统引擎；请重新检查")
-            return
-        }
-        status = .failed("挂载未在 30 秒内完成，请查看运行记录")
-        appendLog("挂载超时，正在停止未完成的文件系统引擎")
-        _ = await ProcessRunner.stop(process)
+        guard current() else { return }
+        mountStateKnown = false
+        status = .failed("无法确认挂载是否完成，已保留文件系统引擎；请重新检查")
     }
 
-    private func handleTermination(process: Process, status terminationStatus: Int32) {
-        guard engineProcess === process else { return }
-        let intendedStop = intentionallyStoppedEngine === process
-        if intendedStop { intentionallyStoppedEngine = nil }
-        let wasUnmounting = self.status == .unmounting || intendedStop
-        let failedDuringStartup = self.status == .mounting
-        let mountPath = activeMountPath ?? settings.mountPath
-        let diagnosticOutput = mountDiagnostics?.text ?? ""
+    /// Hold the old owner and the exclusive transition flag through the last
+    /// read and the entire recursive clear. Only this engine's own subdirectory
+    /// may be touched; never clean an adopted mount or the independent bridge.
+    private func verifyRelease(_ scope: MountScope, clean: Bool) async -> MountPresence? {
+        guard let observed = await inspectMount(scope) else { return nil }
+        guard observed == .none, clean, let process = engineProcess, !process.isRunning,
+              finishingMount, settings.profile == .zeroResidual || settings.autoCleanup else { return observed }
+        guard let cache = ownedMountCache else {
+            appendLog("无法确认挂载缓存归属，已保留缓存")
+            return .unknown
+        }
+        guard let latest = await inspectMount(scope) else { return nil }
+        guard latest == .none else { return latest }
+        do {
+            try await Task.detached(priority: .utility) { try cache.clear() }.value
+        } catch {
+            // Do not retry automatically or clear a replacement indirectly on
+            // quit. Keep ownership uncertain until the user rechecks.
+            preserveReplacedCache = true
+            guard scope == mountScope else { return nil }
+            mountStateKnown = false
+            hasActiveMount = false
+            activeMountPath = nil
+            let issue = "无法清理挂载缓存：\(error.localizedDescription)；请重新检查"
+            status = .failed(issue)
+            appendLog(issue)
+            refreshCacheUsage()
+            return nil
+        }
+        refreshCacheUsage()
+        return await inspectMount(scope)
+    }
+
+    private func retireMount(_ process: Process) {
+        guard engineProcess === process, !process.isRunning else { return }
+        invalidateMountWork()
+        mountLogMonitor?.cancel()
+        mountLogMonitor = nil
         outputPipe = nil
         errorPipe = nil
         mountDiagnostics = nil
         engineProcess = nil
-        let presence = mountPresence(at: mountPath)
-        mountStateKnown = presence != .unknown
-        if infuseBridgeProcess?.isRunning != true {
+        ownedMountCache = nil
+        if infuseBridgeProcess == nil, !operationBusy {
             RuntimeConfiguration.remove(at: paths.runtimeConfig)
         }
+    }
 
-        if presence == .none, settings.profile == .zeroResidual || settings.autoCleanup {
-            try? SafeCacheManager(
-                cacheRoot: paths.mountCacheDirectory,
-                allowedParent: paths.supportDirectory
-            ).clear()
-            try? paths.prepare()
-        }
-        refreshCacheUsage()
+    private func handleTermination(process: Process, status terminationStatus: Int32) async {
+        guard engineProcess === process, !process.isRunning, !finishingMount, !isShuttingDown else { return }
+        finishingMount = true
+        invalidateMountWork()
+        defer { retireMount(process); finishingMount = false }
+        let failedDuringStartup = status == .mounting
+        let scope = mountScope
+        let diagnosticOutput = mountDiagnostics?.text ?? ""
+        guard let presence = await verifyRelease(scope, clean: true) else { return }
+        mountStateKnown = presence != .unknown
 
-        if presence == .none, failedDuringStartup, terminationStatus != 0,
-           mayRetryBusyMount, !isShuttingDown,
+        if presence == .none, failedDuringStartup, terminationStatus != 0, mayRetryBusyMount,
            MountAttemptDiagnostics.isBusyFailure(output: diagnosticOutput) {
             hasActiveMount = false
             activeMountPath = nil
-            appendLog("macFUSE 暂时忙碌；已确认旧引擎退出且没有挂载，稍候自动重试一次")
-            mountRetryTask = Task { @MainActor [weak self] in
-                do { try await Task.sleep(for: .milliseconds(900)) } catch { return }
-                guard let self, !Task.isCancelled else { return }
-                self.mountRetryTask = nil
-                guard !self.isShuttingDown, !self.isBusy, !self.isChecking,
-                      self.engineProcess == nil, self.settings.mountPath == mountPath,
-                      self.mountPresence(at: mountPath) == .none else {
-                    self.status = .failed("挂载资源仍需检查，自动重试已暂停；请重新检查后挂载")
-                    self.refreshMountStatus()
-                    return
-                }
-                self.status = .notMounted
-                await self.mount(retryBusyMount: false)
-            }
+            retireMount(process)
+            scheduleBusyRetry(scope: mountScope)
             return
         }
 
-        if presence == .quark {
+        switch presence {
+        case .quark:
             hasActiveMount = true
-            activeMountPath = mountPath
+            activeMountPath = scope.path
             mountNeedsRecovery = true
-            self.status = .failed("文件系统引擎已停止，但 Quark 挂载仍在；请先卸载后重新挂载")
+            status = .failed("文件系统引擎已停止，但 Quark 挂载仍在；请先卸载后重新挂载")
             appendLog("检测到残留 Quark 挂载，已保留缓存并等待安全卸载")
-        } else if presence == .unknown {
-            self.status = .failed("文件系统引擎已停止，无法确认挂载状态；已保留缓存，请重新检查")
-        } else if presence == .conflict {
+        case .unknown:
+            status = .failed("文件系统引擎已停止，无法确认挂载状态；已保留缓存，请重新检查")
+        case .conflict:
             hasActiveMount = false
             activeMountPath = nil
-            self.status = .failed("挂载位置被其他磁盘占用，QuarkFS 不会卸载它")
-        } else if wasUnmounting {
+            status = .failed("挂载位置被其他磁盘占用，QuarkFS 不会卸载它")
+        case .none:
             hasActiveMount = false
             activeMountPath = nil
-            self.status = .notMounted
-        } else if terminationStatus == 0 {
-            hasActiveMount = false
-            activeMountPath = nil
-            self.status = .notMounted
-        } else if case .failed = self.status {
-            hasActiveMount = false
-            activeMountPath = nil
-        } else {
-            hasActiveMount = false
-            activeMountPath = nil
-            self.status = .failed(MountAttemptDiagnostics.failureMessage(status: terminationStatus, output: diagnosticOutput))
+            if terminationStatus == 0 {
+                status = .notMounted
+            } else if case .failed = status {
+                // Keep a more specific diagnostic (e.g. confirmation timeout).
+            } else {
+                status = .failed(MountAttemptDiagnostics.failureMessage(status: terminationStatus, output: diagnosticOutput))
+            }
         }
-        if case .failed(let detail) = self.status { appendLog(detail) }
+        if case .failed(let detail) = status { appendLog(detail) }
         appendLog("文件系统引擎已停止")
     }
 
-    private func refreshMountStatus() {
-        let mountPath = activeMountPath ?? settings.mountPath
-        let presence = mountPresence(at: mountPath)
+    private func scheduleBusyRetry(scope: MountScope) {
+        appendLog("macFUSE 暂时忙碌；已确认旧引擎退出且没有挂载，稍候自动重试一次")
+        mountRetryTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(900)) } catch { return }
+            guard let self, !Task.isCancelled, scope == self.mountScope else { return }
+            self.mountRetryTask = nil
+            guard !self.isBusy, !self.isChecking, self.engineProcess == nil else {
+                self.status = .failed("挂载资源仍需检查，自动重试已暂停；请重新检查后挂载")
+                return
+            }
+            self.status = .notMounted
+            // mount() owns a new epoch and probes again before retry and launch.
+            await self.mount(retryBusyMount: false)
+        }
+    }
+
+    private func publishMountStatus(_ presence: MountPresence, at mountPath: String) {
         mountStateKnown = presence != .unknown
         switch presence {
         case .unknown:
@@ -1451,24 +1598,9 @@ final class AppModel: ObservableObject {
         case .none:
             hasActiveMount = false
             mountNeedsRecovery = false
-            if status == .mounted || status == .unmounting {
-                activeMountPath = nil
-                status = .notMounted
-            }
+            if engineProcess == nil { activeMountPath = nil }
+            if status == .mounted || status == .unmounting { status = .notMounted }
         }
-    }
-
-    private func mountPresence(at path: String) -> MountPresence {
-        guard let result = try? ProcessRunner.run(
-            executable: system.mountTable,
-            arguments: []
-        ), result.status == 0 else {
-            return .unknown
-        }
-        return MountDetector.presence(
-            output: result.standardOutput + result.standardError,
-            path: path
-        )
     }
 
     /// Engines write read failures only to their log files. Follow the log
