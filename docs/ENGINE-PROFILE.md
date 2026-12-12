@@ -4,8 +4,9 @@ QR login and the provider's built-in default use `QuarkFS`. In 2.0.1,
 `RuntimeConfiguration` sets the private Quark remote's `user_agent` to the Quark
 desktop value from 1.2.2. It applies to both Finder and WebDAV. The Drive API
 retains its upstream Origin and Referer headers. The content client uses the
-same configured user agent without adding those API headers. An explicit
-refusal ends the operation. See [ADR 0003](decisions/0003-drive-request-compatibility.md).
+same configured user agent without adding those API headers. Build 2 of 2.0.1 restores the
+cached link behavior described in [ADR 0004](decisions/0004-cached-link-requests.md).
+The client profile stays fixed as described in [ADR 0003](decisions/0003-drive-request-compatibility.md).
 
 ## Reproduce and verify
 
@@ -40,6 +41,13 @@ Inside that root run:
 ~~~sh
 go test -mod=readonly -race ./backend/quark -run '^(TestQuarkFS.*|TestDownloadURLSyncAndRange)$' -count=1 -timeout=120s
 ~~~
+
+A read-only cached open may repeat link lookup when the decoded response
+contains size code 23018. The limit of twelve includes the initial lookup
+and any temporary gateway failures.
+An authentication challenge, a rate limit or a server backoff ends the
+sequence. Uncached reads use one lookup for this response. Once a link is
+available the following content rules apply.
 
 One provider content Open may make one initial GET plus two additional calls for
 interrupted transfers or an empty 502/503/504 without a retry directive or challenge.

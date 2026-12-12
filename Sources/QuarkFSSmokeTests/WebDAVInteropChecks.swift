@@ -218,6 +218,10 @@ func runWebDAVInteropChecks() async throws {
     verify(EngineIssue.classify("quark HTTP error: http_status=429: EOF") == .rateLimited(file: nil)
            && EngineIssue.classify("quark API error: status=429 code=123") == .rateLimited(file: nil),
            "rate limiting is distinct from access denial")
+    verify(EngineIssue.classify("quark HTTP error: http_status=401 status=400 code=23018") == .loginExpired
+           && EngineIssue.classify("quark HTTP error: http_status=429 status=400 code=23018") == .rateLimited(file: nil)
+           && EngineIssue.classify("quark API error: status=429 code=23018") == .rateLimited(file: nil),
+           "terminal authentication and pacing signals take precedence over a repeated size code")
     verify(EngineIssue.classify("quark HTTP error: http_status=403 status=403 code=23018") == .downloadSizeLimit(file: nil)
            && EngineIssue.classify("quark HTTP error: http_status=403 status=403 code=31001") == .loginExpired,
            "specific service errors take precedence over the HTTP status")

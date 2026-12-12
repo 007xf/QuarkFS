@@ -1,5 +1,5 @@
 // QuarkFS: narrow, read-only recovery in the provider that owns each range.
-// The caller uses a single native client; a refusal is final for this read.
+// The client profile stays fixed across link requests and content transfers.
 package quark
 
 import (
@@ -15,17 +15,25 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/rclone/rclone/backend/quark/api"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/fserrors"
 	"github.com/rclone/rclone/lib/rest"
 )
 
-const maxContentCalls = 3
+const (
+	maxContentCalls = 3
+	// One cached WebDAV read in 1.2.2 made up to 12 link requests in
+	// the loopback fixture. Keep one budget, including the first call.
+	maxCachedLinkCalls = 12
+)
 
 // QuarkFSGuard scopes a version pin to a cache item or one uncached handle.
 // Never pin a directory's shared Object forever: a fresh open can see new data.
 func (o *Object) QuarkFSGuard(check func(string) bool) fs.Object {
 	copy := *o
+	// Only a read-only cache item supplies its own version check.
+	copy.cachedRead = check != nil
 	if check == nil {
 		var mu sync.Mutex
 		var version string
@@ -40,6 +48,77 @@ func (o *Object) QuarkFSGuard(check func(string) bool) fs.Object {
 	}
 	copy.checkVersion = check
 	return &copy
+}
+
+// Interpret only decoded fields from the download link endpoint. Never
+// infer size restrictions from a message, a URL or a numeric substring.
+func linkSizeResponse(resp *http.Response, result *api.DownloadResponse, err error) bool {
+	if resp == nil {
+		return false
+	}
+	var payload api.Response
+	switch resp.StatusCode {
+	case http.StatusOK:
+		if err != nil || result == nil {
+			return false
+		}
+		payload = result.Response
+	case http.StatusBadRequest, http.StatusForbidden:
+		var apiErr *api.Error
+		if !errors.As(err, &apiErr) {
+			return false
+		}
+		payload = apiErr.Response
+	default:
+		return false
+	}
+	switch payload.Status {
+	case 0, http.StatusOK, http.StatusBadRequest, http.StatusForbidden:
+		return payload.Code == 23018
+	}
+	return false
+}
+
+// Count gateway and size responses in the same budget. CallNoRetry keeps
+// the shared pacer's delay and connection limits without a nested retry loop.
+// The caller checks the final API result and resolves synchronous or async URLs.
+func (f *Fs) requestLink(ctx context.Context, cached bool, request any, result *api.DownloadResponse) error {
+	const path = "/1/clouddrive/file/download"
+	if !cached {
+		return f.callJSON(ctx, http.MethodPost, path, nil, request, result)
+	}
+	opts := rest.Opts{Method: http.MethodPost, Path: path, Parameters: apiParameters(nil)}
+	transportLeft := max(0, fs.GetConfig(ctx).LowLevelRetries-1)
+	for attempt := 1; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var again bool
+		err := f.pacer.CallNoRetry(func() (bool, error) {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			*result = api.DownloadResponse{}
+			resp, err := f.srv.CallJSON(ctx, &opts, request, result)
+			if resp != nil && (len(resp.Header.Values("Retry-After")) > 0 ||
+				len(resp.Header.Values("WWW-Authenticate")) > 0 || len(resp.Header.Values("Proxy-Authenticate")) > 0) {
+				return false, err
+			}
+			if linkSizeResponse(resp, result, err) {
+				again = true
+				return false, err
+			}
+			retry, err := f.shouldRetry(ctx, resp, err)
+			if retry && transportLeft > 0 {
+				again = true
+				transportLeft--
+			}
+			return retry, err
+		})
+		if !again || attempt >= maxCachedLinkCalls {
+			return err
+		}
+	}
 }
 
 // A response with an error payload, authentication challenge, or server
@@ -125,7 +204,7 @@ func (o *Object) openVerified(ctx context.Context, options ...fs.OpenOption) (io
 	if err := ctx.Err(); err != nil {
 		return nil, fserrors.NoLowLevelRetryError(err)
 	}
-	url, err := o.fs.getDownloadURL(ctx, o.id)
+	url, err := o.fs.downloadURLForRead(ctx, o.id, o.cachedRead)
 	if err != nil {
 		return nil, fserrors.NoLowLevelRetryError(err)
 	}

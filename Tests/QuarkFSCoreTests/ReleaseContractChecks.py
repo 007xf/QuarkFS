@@ -51,6 +51,10 @@ if len(sys.argv) > 1:
         require((app / "Contents" / f).is_file(), f"missing component: {f}")
     docs = app / "Contents/Resources/Documentation"
     check_readme_links(docs, "PROJECT_OVERVIEW.md")
+    for decision in (REPO / "docs/decisions").glob("*.md"):
+        packaged = docs / "docs/decisions" / decision.name
+        require(packaged.is_file() and packaged.read_bytes() == decision.read_bytes(),
+                f"missing or stale architecture decision: {decision.name}")
     for src, packaged in [("README.md", "README.md"), ("README.zh-CN.md", "README.zh-CN.md"),
                           ("01 项目说明.md", "PROJECT_OVERVIEW.md"), ("04 免责声明.md", "DISCLAIMER.md"),
                           ("05 更新记录.md", "CHANGELOG.md"), ("Resources/ThirdParty/rclone-COPYING", "rclone-COPYING")]:

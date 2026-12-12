@@ -169,7 +169,7 @@ func newRangeFixture(t *testing.T, mode string, size int64) (*Object, *rangeFixt
 			w.(http.Flusher).Flush()
 		}
 		switch mode {
-		case "cacheHealthy", "cacheSwitch", "normal", "recoverBusy", "shift", "wrongSize", "wrongEnd", "shortLength", "noRange", "gzip":
+		case "apiReadyLast", "apiReadySoon", "cacheHealthy", "cacheSwitch", "normal", "recoverBusy", "shift", "wrongSize", "wrongEnd", "shortLength", "noRange", "gzip":
 		case "zero":
 			if count == 1 {
 				return
@@ -200,11 +200,15 @@ func newRangeFixture(t *testing.T, mode string, size int64) (*Object, *rangeFixt
 			_, _ = fmt.Fprintf(w, `{"status":200,"code":0,"data":{"list":[{"fid":"sample","pdir_fid":"0","file_name":"fixture.mp4","file":true,"size":%d,"updated_at":1700000000000}]}}`, size)
 			return
 		}
-		fixture.api.Add(1)
+		attempt := fixture.api.Add(1)
 		if r.URL.Path != "/1/clouddrive/file/download" {
 			w.WriteHeader(404)
 			return
 		}
+		assert.Equal(t, http.MethodPost, r.Method)
+		body, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+		assert.JSONEq(t, `{"fids":["sample"]}`, string(body))
 		switch mode {
 		case "api401":
 			w.WriteHeader(401)
@@ -215,11 +219,44 @@ func newRangeFixture(t *testing.T, mode string, size int64) (*Object, *rangeFixt
 		case "api429":
 			w.WriteHeader(429)
 			return
-		case "apiLimit", "apiLimit403":
-			if mode == "apiLimit403" {
-				w.WriteHeader(http.StatusForbidden)
+		case "apiSimilar":
+			_, _ = io.WriteString(w, `{"status":400,"code":230180,"message":"code=23018"}`)
+			return
+		case "apiLimit", "apiLimit400", "apiLimit403", "apiMixed", "apiReadySoon", "apiReadyLast",
+			"apiBackoff", "apiChallenge", "apiStop429", "apiStop401", "apiStatus429":
+			if mode == "apiReadySoon" && attempt >= 3 || mode == "apiReadyLast" && attempt >= 12 {
+				break
 			}
-			_, _ = io.WriteString(w, `{"status":403,"code":23018,"message":"refused"}`)
+			status, payload := http.StatusOK, http.StatusBadRequest
+			switch mode {
+			case "apiMixed":
+				if attempt == 1 || attempt == 5 {
+					w.Header().Set("Content-Length", "0")
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+			case "apiLimit400":
+				status = http.StatusBadRequest
+			case "apiLimit403":
+				status, payload = http.StatusForbidden, http.StatusForbidden
+			case "apiBackoff":
+				w.Header().Set("Retry-After", "120")
+			case "apiChallenge":
+				status = http.StatusForbidden
+				w.Header().Set("WWW-Authenticate", "Bearer")
+			case "apiStop429":
+				if attempt > 1 {
+					status = http.StatusTooManyRequests
+				}
+			case "apiStop401":
+				if attempt > 1 {
+					status = http.StatusUnauthorized
+				}
+			case "apiStatus429":
+				payload = http.StatusTooManyRequests
+			}
+			w.WriteHeader(status)
+			_, _ = fmt.Fprintf(w, `{"status":%d,"code":23018,"message":"size limit"}`, payload)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -277,6 +314,69 @@ func TestQuarkFSRange(t *testing.T) {
 			require.True(t, bytes.Equal(data, fixtureBytes(boundary, tc.returned)), "bytes must be a prefix from one edition")
 		})
 	}
+}
+
+// A guarded read-only cache item has a link budget of its own. Direct
+// opens and content requests must not inherit that budget.
+func TestQuarkFSCachedLinks(t *testing.T) {
+	for _, tc := range []struct {
+		mode        string
+		links, gets int32
+		ok          bool
+	}{
+		{"normal", 1, 1, true}, {"apiReadySoon", 3, 1, true}, {"apiReadyLast", 12, 1, true},
+		{"apiMixed", 12, 0, false}, {"apiLimit", 12, 0, false}, {"apiLimit400", 12, 0, false}, {"apiLimit403", 12, 0, false},
+		{"api401", 1, 0, false}, {"api403", 1, 0, false}, {"api429", 1, 0, false},
+		{"apiBackoff", 1, 0, false}, {"apiChallenge", 1, 0, false}, {"apiSimilar", 1, 0, false},
+		{"apiStop429", 2, 0, false}, {"apiStop401", 2, 0, false}, {"apiStatus429", 1, 0, false},
+		{"refused", 1, 1, false}, {"retryAfter", 1, 1, false},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			obj, fx := newRangeFixture(t, tc.mode, fileSize)
+			cache := obj.QuarkFSGuard(func(string) bool { return true })
+			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+			defer cancel()
+			r, err := cache.Open(ctx, &fs.RangeOption{Start: boundary, End: boundary + span - 1})
+			if tc.ok {
+				require.NoError(t, err)
+				b, err := io.ReadAll(r)
+				require.NoError(t, r.Close())
+				require.NoError(t, err)
+				require.True(t, bytes.Equal(b, fixtureBytes(boundary, span)))
+			} else {
+				require.Error(t, err)
+				require.True(t, fserrors.IsNoLowLevelRetryError(err), err.Error())
+				if strings.HasPrefix(tc.mode, "apiLimit") || tc.mode == "apiMixed" {
+					require.ErrorContains(t, err, "code=23018")
+				}
+			}
+			require.Equal(t, tc.links, fx.api.Load())
+			require.Equal(t, tc.gets, fx.gets.Load())
+			require.False(t, obj.cachedRead, "the directory object must remain unmodified")
+		})
+	}
+}
+
+func TestQuarkFSCancelCachedLink(t *testing.T) {
+	obj, fx := newRangeFixture(t, "apiLimit", fileSize)
+	cache := obj.QuarkFSGuard(func(string) bool { return true })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := cache.Open(ctx, &fs.RangeOption{Start: 0, End: 1023})
+		done <- err
+	}()
+	require.Eventually(t, func() bool { return fx.api.Load() >= 2 }, 2*time.Second, 5*time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancelled link request did not stop")
+	}
+	require.Less(t, fx.api.Load(), int32(maxCachedLinkCalls))
+	require.Zero(t, fx.gets.Load())
 }
 
 func TestQuarkFSSeek(t *testing.T) {
@@ -380,7 +480,7 @@ func TestQuarkFSVFS(t *testing.T) {
 // A real VFS file handle (rather than the small Item fixture) detects cache
 // reuse across a failed read, an immediate close/reopen and a fresh VFS.
 func TestQuarkFSFileVersions(t *testing.T) {
-	for _, mode := range []string{"cacheHealthy", "cacheSwitch", "cacheCut", "cacheWeak", "cacheMissing", "cacheRestart"} {
+	for _, mode := range []string{"apiReadySoon", "apiLimit400", "cacheHealthy", "cacheSwitch", "cacheCut", "cacheWeak", "cacheMissing", "cacheRestart"} {
 		t.Run(mode, func(t *testing.T) {
 			old := config.GetCacheDir()
 			require.NoError(t, config.SetCacheDir(t.TempDir()))
@@ -413,6 +513,20 @@ func TestQuarkFSFileVersions(t *testing.T) {
 			}
 			want := fixtureBytes(fileSize-span, span)
 			first, err := read()
+			if mode == "apiReadySoon" {
+				require.NoError(t, err)
+				require.True(t, bytes.Equal(first, want))
+				require.Equal(t, int32(3), fx.api.Load())
+				require.Equal(t, int32(1), fx.gets.Load())
+				return
+			}
+			if mode == "apiLimit400" {
+				require.ErrorContains(t, err, "code=23018")
+				require.Empty(t, first)
+				require.Equal(t, int32(12), fx.api.Load())
+				require.Zero(t, fx.gets.Load())
+				return
+			}
 			if mode == "cacheHealthy" {
 				require.NoError(t, err)
 				require.True(t, bytes.Equal(first, want))

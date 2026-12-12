@@ -38,22 +38,23 @@ public enum EngineIssue: Hashable, Sendable {
         } else {
             lowercased = line.lowercased()
         }
+        // A session expiry or a rate limit ends a link retry sequence,
+        // even when the provider repeats the previous size code.
+        if lowercased.contains("require login") || hasToken("http_status=401", in: lowercased)
+            || hasToken("code=31001", in: lowercased) || hasToken("quark api error: status=401", in: lowercased) {
+            return .loginExpired
+        }
+        func providerStatus(_ status: String) -> Bool {
+            guard lowercased.contains("quark ") else { return false }
+            return ["quark content http_status=", "quark http error: http_status=", "quark api error: status="].contains {
+                hasToken($0 + status, in: lowercased)
+            }
+        }
+        if providerStatus("429") { return .rateLimited(file: file) }
         if hasToken("code=23018", in: lowercased) || lowercased.contains("download file size limit") {
             return .downloadSizeLimit(file: file)
         }
-        // Quark rejects an expired session with HTTP 401 / code 31001.
-        if lowercased.contains("require login") || hasToken("http_status=401", in: lowercased)
-            || hasToken("code=31001", in: lowercased) {
-            return .loginExpired
-        }
-        // A specific provider code takes precedence over a generic status.
-        // Keep the prefix attached so unrelated status text cannot trigger it.
-        if lowercased.contains("quark ") {
-            for prefix in ["quark content http_status=", "quark http error: http_status=", "quark api error: status="] {
-                if hasToken(prefix + "403", in: lowercased) { return .accessDenied(file: file) }
-                if hasToken(prefix + "429", in: lowercased) { return .rateLimited(file: file) }
-            }
-        }
+        if providerStatus("403") { return .accessDenied(file: file) }
         if lowercased.contains("quarkfs incomplete read") {
             return .incompleteRead(file: file)
         }

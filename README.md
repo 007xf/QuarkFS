@@ -13,10 +13,16 @@ Browse Quark Drive in Finder or play files through a local WebDAV connection. Qu
 
 _Connection overview, rendered from the native window with sample data. The interface is in Simplified Chinese; the labels below match the app._
 
-## What's new in 2.0.1 (build 1)
+## What's new in 2.0.1 (build 2)
+
+> If you encounter a bug, please revert to [version 1.2.1](https://github.com/007xf/QuarkFS/releases/tag/v1.2.1).
+
+- **Cached reads retry automatically.** WebDAV and Finder mounts with a disk cache can repeat a link request after size code 23018. They keep the same account and client profile for up to 12 attempts in total and stop as soon as a link is available.
 
 - **Large file compatibility.** Finder and WebDAV use the same Quark desktop user agent as 1.2.2 to request download links and read files. QR login, account settings and byte-range verification are unchanged.
-- **Clearer read errors.** QuarkFS distinguishes file size limits (23018), access denied (403), rate limiting (429) and expired logins. A service refusal ends the read. Temporary interruptions can still resume when the file version and remaining range match.
+- **Clearer read errors.** QuarkFS distinguishes file size limits (23018), access denied (403), rate limiting (429) and expired logins. An expired session, a plain 403, a rate limit or a request to wait stops the retry sequence. Temporary interruptions can still resume when the file version and remaining range match.
+
+If you have 2.0.1 build 1, download build 2 from the release page. A build change alone does not trigger an update notification.
 
 Use only files you are authorised to read. QuarkFS reports provider limits, including size restrictions. A healthy local connection does not mean the provider will allow every file. See [large files](#large-files).
 
@@ -105,7 +111,7 @@ In a Flayer version with the dedicated QuarkFS source, first sign in to QuarkFS 
 
 In 2.0.1, file requests use the Quark desktop user agent from 1.2.2. QR login still identifies as QuarkFS. Quark determines which files your account can read.
 
-If Quark refuses a file (code 23018), the connection area, menu bar and activity log show its name and the reason. Check the official Quark app for supported ways to open it. If the error says your login has expired, sign out under “Components & account” and scan the QR code again.
+Direct reads and Finder mounts in No residue mode request a size-limited link once. If Quark still returns code 23018, the connection area, menu bar and activity log show its name and the reason. Check the official Quark app for supported ways to open it. If the error says your login has expired, sign out under “Components & account” and scan the QR code again.
 
 ### Mount failures
 

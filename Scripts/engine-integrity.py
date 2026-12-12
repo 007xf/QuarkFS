@@ -47,6 +47,18 @@ def prepare(root):
 \t}
 \treturn fserrors.ShouldRetry(err), err""")
 
+    # Only the link endpoint needs the cached read policy. Keep the normal
+    # provider entry point for direct callers and the upstream transfer tests.
+    signature = "func (f *Fs) getDownloadURL(ctx context.Context, id string) (string, error) {"
+    text = change(files[PROVIDER], signature, signature + """
+\treturn f.downloadURLForRead(ctx, id, false)
+}
+
+func (f *Fs) downloadURLForRead(ctx context.Context, id string, cached bool) (string, error) {""")
+    files[PROVIDER] = change(text,
+        'f.callJSON(ctx, http.MethodPost, "/1/clouddrive/file/download", nil, &request, &response)',
+        'f.requestLink(ctx, cached, &request, &response)')
+
     # Do not let the outer VFS retry budget undo a terminal read decision.
     # A new open obtains a new downloader set, not a permanently poisoned Fs.
     text = change(files[CACHE], "\tlastErr    error // last error received",
@@ -70,7 +82,7 @@ def prepare(root):
                           "if retries >= lowLevelRetries || fserrors.IsNoLowLevelRetryError(err) {")
 
     files[PROVIDER] = change(files[PROVIDER], "type Object struct {",
-                             "type Object struct {\n\tcheckVersion func(string) bool")
+                             "type Object struct {\n\tcheckVersion func(string) bool\n\tcachedRead bool")
     text = change(files[CACHE], "\tctx, cancel := context.WithCancel(ctx)",
                   """\tif provider, ok := src.(interface{ QuarkFSGuard(func(string) bool) fs.Object }); ok {
 \t\tvar check func(string) bool
@@ -141,11 +153,11 @@ def prepare(root):
 OUTPUT = {
     ITEM: "011147bc9bd20e63769c37eb8b27b1576a906ff4be694190306ad815e36f8218",
     "vfs/vfscache/quarkfs_cache.go": "49dcf26813e9a9e18b368399265b1cec387f4a276f890bc9c17920e44a1cdb52",
-    PROVIDER: "35d5b6077cb1140110f4cc5dcf15d73e64811b313f8c0439ed43d165868924e7",
+    PROVIDER: "307af2845fd8bbe56d20826841d8cde4750088ba4e97d05b26fb292a281ec685",
     CACHE: "04a0caaf381845f84e3f7bfcca89c981565bbd85604ce8447b9f531582874e4b",
     DIRECT: "3223c6ff50fd50890f5f233332e479e63b1e5508f0eade0ba9244f4c1c6b91ce",
-    "backend/quark/quarkfs_read.go": "b24dc5cabd351566a679a0e5ade610b4cbec4aa7cdf7baf4e8f4873224e4e470",
-    "backend/quark/quarkfs_read_test.go": "ee1bd77772c1097e3a49a4a81f7762e60009fa5d441e4d00189db50f3eb3be61",
+    "backend/quark/quarkfs_read.go": "c62106baf8c36e5887de7c4fded42c9cde42e1d157d1b1613d3139d4f2fabb4b",
+    "backend/quark/quarkfs_read_test.go": "8985e27bcc422cb359cbad7ff50007a717eb42e7db79a5b04bf76b20e159e33f",
 }
 
 

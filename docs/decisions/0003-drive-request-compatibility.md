@@ -1,5 +1,7 @@
 # ADR 0003 — Restore the 1.2.2 file request profile
 
+[ADR 0004](0004-cached-link-requests.md) updates the single-lookup rule for cached size responses in build 2.
+
 QuarkFS 1.3.0 changed the headers used to read files. Some large files that
 opened in 1.2.2 may then fail with error 23018. Version 2.0.1 restores
 the 1.2.2 file request profile while keeping the range validation and retry

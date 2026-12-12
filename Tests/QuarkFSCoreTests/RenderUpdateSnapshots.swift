@@ -466,9 +466,9 @@ struct RenderUpdateSnapshots {
             defer { defaults.removePersistentDomain(forName: suite) }
 
             let notes = [
-                "• Finder 和 WebDAV 恢复 1.2.2 的大文件读取设置。",
-                "• 区分大小限制、访问被拒绝和请求过于频繁。",
-                "• 保留原有账号、端口、挂载目录和缓存偏好。"
+                "• 缓存读取遇到 23018 时，自动重试下载链接。",
+                "• 使用相同账号和标识，含首次最多请求 12 次。",
+                "• 如果有 bug，请退回 1.2.1 版本。"
             ].joined(separator: "\n")
             let transport = SnapshotTransport(mode: .release(tag: "v\(version)", publishedAt: "2026-12-12T00:00:00Z", body: notes))
             let system = SystemServices(
