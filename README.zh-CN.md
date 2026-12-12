@@ -4,22 +4,19 @@
 
 在 Finder 里浏览夸克网盘，或让同一台 Mac 上的播放器通过 WebDAV 读取文件。QuarkFS 是非官方的**只读**菜单栏工具，支持 **macOS 14 及以上的 Apple Silicon Mac**。它不会向网盘上传、重命名或删除文件。
 
-[下载 2.0.0](https://github.com/007xf/QuarkFS/releases/tag/v2.0.0) · [安装与登录](#最快开始) · [Infuse](#infuse-配置) · [Flayer](#flayer) · [常见问题](#常见问题)
+[下载 2.0.1](https://github.com/007xf/QuarkFS/releases/tag/v2.0.1) · [安装与登录](#最快开始) · [Infuse](#infuse-配置) · [Flayer](#flayer) · [常见问题](#常见问题)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/window-dark.png">
-  <img alt="QuarkFS 2.0.0 连接概览：Finder 已挂载至 /Users/you/Quark，本机 WebDAV 已在 127.0.0.1:8686 就绪" src="docs/images/window-light.png" width="826">
+  <img alt="QuarkFS 2.0.1 连接概览：Finder 已挂载至 /Users/you/Quark，本机 WebDAV 已在 127.0.0.1:8686 就绪" src="docs/images/window-light.png" width="826">
 </picture>
 
 _连接概览。用示例数据在原生窗口中离屏渲染，未使用真实网盘账号。_
 
-## 2.0.0（构建 1）的新内容
+## 2.0.1（构建 1）的新内容
 
-- **两种连接分开看。** 在同一页打开或卸载 Finder 磁盘、启停本机 WebDAV。要改目录就展开“挂载设置”，要改端口就展开“连接设置”。
-- **常用操作放在侧栏。** 查看磁盘占用、切换缓存策略、管理账号。运行记录按时间从新到旧排列，可搜索最近的 120 条。菜单中的“检查更新…”直接打开更新页。
-- **检查挂载时，窗口不再等着系统命令返回。** 后台核对挂载表；如果结果不完整或目录被调换，宁可停止操作，也不会直接把目录当成空闲。
-- **启动本机 WebDAV 时少等一会儿。** 更早检查监听端口，仍要核实进程归属并成功读取根目录，才会显示连接就绪。这个改动不提高网盘下载速度。
-- **沿用 1.3.0 的引擎和连接设置。** 保留账号、端口、挂载目录、缓存偏好和快捷键。本版构建号从 1 开始，更新检查按发行版本号比较，1.3.0（构建 9）仍能识别 2.0.0 为新版。
+- **恢复大文件兼容设置。** Finder 和 WebDAV 沿用 1.2.2 的夸克桌面版标识获取下载链接、读取文件。扫码登录、账号设置和分段校验保持不变。
+- **区分读取失败的原因。** 文件大小限制（23018）、访问被拒绝（403）、请求过于频繁（429）和登录失效各有提示。服务明确拒绝时停止本次读取。临时断流后，已读部分的文件版本和剩余范围能核实时仍可续读。
 
 请只读取你有权访问的文件。本机连接就绪不代表网盘允许读取所有文件。遇到服务端限制时，QuarkFS 会显示原因，详见[大文件读取与限制](#大文件读取与限制)。
 
@@ -29,7 +26,7 @@ _连接概览。用示例数据在原生窗口中离屏渲染，未使用真实�
 
 ### 直接使用发布包
 
-1. 从 [v2.0.0 发行页](https://github.com/007xf/QuarkFS/releases/tag/v2.0.0) 下载 `QuarkFS-2.0.0-macOS-arm64.zip` 和同名 `.sha256` 文件，在同一目录执行 `shasum -a 256 -c QuarkFS-2.0.0-macOS-arm64.zip.sha256`。校验不一致时不要安装。
+1. 从 [v2.0.1 发行页](https://github.com/007xf/QuarkFS/releases/tag/v2.0.1) 下载 `QuarkFS-2.0.1-macOS-arm64.zip` 和同名 `.sha256` 文件，在同一目录执行 `shasum -a 256 -c QuarkFS-2.0.1-macOS-arm64.zip.sha256`。校验不一致时不要安装。
 2. 如果是升级，先停止播放、在 QuarkFS 中卸载磁盘并**退出应用**。解压后将 `QuarkFS.app` 拖进“应用程序”，替换同名旧版。旧版只保留 ZIP，避免 Spotlight 出现多个入口。
 3. 本包为 **ad-hoc 签名，未使用 Apple Developer ID 签名或公证**。仅在确认来源可信、校验通过后操作：若首次打开被系统阻止，macOS 15 及以后可到“系统设置 → 隐私与安全性”查看是否有“仍要打开”；macOS 14 可在 Finder 中按住 Control 点按应用，选择“打开”。
 4. 在“连接概览”点“扫码登录”，用夸克 App 扫码并确认。其他登录方式在“组件与账号”。登录凭据保存在 macOS 钥匙串中，请勿分享 Cookie 或复制出的连接信息。
@@ -99,12 +96,12 @@ QuarkFS 运行并完成登录后，会自动启动只读 WebDAV。Infuse 的字�
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/update-dark.png">
-  <img alt="升级提示示例：从 1.3.0 检测到 2.0.0，显示纯文本说明和发行页入口" src="docs/images/update-light.png" width="680">
+  <img alt="升级提示示例：从 2.0.0 检测到 2.0.1，显示纯文本说明和发行页入口" src="docs/images/update-light.png" width="680">
 </picture>
 
 ### 大文件读取与限制
 
-QuarkFS 使用自己的应用标识。服务方按账号及此客户端允许的范围提供文件；旧版能打开的部分大文件，升级后可能无法通过 QuarkFS 打开。
+2.0.1 在获取下载链接和读取文件时沿用 1.2.2 的夸克桌面版标识，扫码登录仍使用 QuarkFS 标识。实际可读范围由夸克按账号和文件决定。
 
 若夸克拒绝读取（代码 23018），连接区域、菜单栏与运行记录会显示原因和文件名。请在夸克官方应用确认可用的读取方式。如果提示登录过期，则应在“组件与账号”中退出后重新扫码。
 

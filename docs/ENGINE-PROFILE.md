@@ -1,12 +1,17 @@
 # QuarkFS engine build profile
 
-QuarkFS is a native macOS client. The QR session and file engine use the QuarkFS application identity. Native requests do not claim a browser page as their origin. Account permissions and file-size restrictions are decided by the service; a refusal is reported to the user, not treated as a request to try a different identity.
+QR login and the provider's built-in default use `QuarkFS`. In 2.0.1,
+`RuntimeConfiguration` sets the private Quark remote's `user_agent` to the Quark
+desktop value from 1.2.2. It applies to both Finder and WebDAV. The Drive API
+retains its upstream Origin and Referer headers. The content client uses the
+same configured user agent without adding those API headers. An explicit
+refusal ends the operation. See [ADR 0003](decisions/0003-drive-request-compatibility.md).
 
 ## Reproduce and verify
 
 1. Use the macOS 14+ Apple Silicon build instructions in the README. Finder release builds require macFUSE. The pinned upstream go.mod requires Go 1.25.0 or newer. In addition to Swift/Go, the build profile uses the Python 3 standard library. The upstream source archive is pinned by both commit and SHA-256 in the engine build script.
-2. Run the engine build script in Scripts (01). Inside a temporary checkout, it verifies the original provider source, applies the reviewed native-client profile, verifies the resulting SHA-256, applies the bounded reader, runs local transfer tests, and builds. No account, access token, or live service is needed.
-3. Run `python3 Tests/QuarkFSCoreTests/EngineProfileChecks.py` for offline regressions. Use `python3 Scripts/engine-profile.py verify .build/engine/rclone` to verify the resulting binary's built-in provider declaration without loading a user configuration.
+2. Run the engine build script in Scripts (01). Inside a temporary checkout, it verifies the original provider source, applies the reviewed request profile, verifies the resulting SHA-256, applies the bounded reader, runs local transfer tests, and builds. No account, access token, or live service is needed.
+3. Run `python3 Tests/QuarkFSCoreTests/EngineProfileChecks.py` for offline regressions. Use `python3 Scripts/engine-profile.py verify .build/engine/rclone` to verify the resulting binary's built-in provider declaration without loading a user configuration. Run `QuarkFSSmokeTests --identity-only` to check the separate runtime override and QR requests.
 4. Scripts 02 and 03 check the actual bundled engine before packaging. The release path verifies arm64, the expected provider, and Finder mount support. The upstream copyright and MIT license text accompany the bundle. A standard build is ad hoc signed, not Apple notarized; compare the separately published release checksum.
 5. Delete the isolated build products to roll back a candidate build. No production account, mount settings, or installed app is modified by building. Installing is a separate operation.
 
@@ -15,11 +20,11 @@ Reviewed source paths and SHA-256:
 | Source | SHA-256 |
 | --- | --- |
 | Pinned upstream provider file | 9e3cebfac5e93d253c5e99f87cd6c219c5b8e68b3b5365ea8577b97248a274f8 |
-| Prepared provider file | 7ae9f34dd4730d32fda126fb1328250078468dc6c7b5bc4cc21492285884df43 |
+| Prepared provider file | de1ef6fb057ba496676c4b9499a4e7501471106df72b26cbc612bf5cd260e418 |
 
 These hashes establish reproducibility of the provider source preparation, not a promise that Go, Xcode and codesign produce byte-identical binaries across toolchains.
 
-## Media read verification (build 9)
+## Media read verification
 
 The second source preparation step, Scripts/engine-integrity.py, verifies the profile
 above plus the pinned VFS source files, applies the reviewed edits and checks seven

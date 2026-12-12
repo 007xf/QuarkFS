@@ -346,6 +346,12 @@ struct RenderUpdateSnapshots {
         try mountScript.write(to: fakeMountTable, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeMountTable.path)
 
+        let infoPlist = try Data(contentsOf: URL(fileURLWithPath: "Resources/Info.plist"))
+        let bundleInfo = try PropertyListSerialization.propertyList(from: infoPlist, format: nil) as? [String: Any]
+        guard let version = bundleInfo?["CFBundleShortVersionString"] as? String else {
+            throw NSError(domain: "Snapshots", code: 32, userInfo: [NSLocalizedDescriptionKey: "Missing app version in Resources/Info.plist"])
+        }
+
         // 1 & 2. Main window (light & dark), in a normal mounted + Infuse-ready state.
         do {
             let paths = AppPaths(baseDirectory: root.appendingPathComponent("Support-readme-window", isDirectory: true))
@@ -358,11 +364,6 @@ struct RenderUpdateSnapshots {
                 unmount: URL(fileURLWithPath: "/usr/bin/true"),
                 macFUSEStatus: { (true, true) }
             )
-            let infoPlist = try Data(contentsOf: URL(fileURLWithPath: "Resources/Info.plist"))
-            let bundleInfo = try PropertyListSerialization.propertyList(from: infoPlist, format: nil) as? [String: Any]
-            guard let version = bundleInfo?["CFBundleShortVersionString"] as? String else {
-                throw NSError(domain: "Snapshots", code: 32, userInfo: [NSLocalizedDescriptionKey: "Missing app version in Resources/Info.plist"])
-            }
             let transport = SnapshotTransport(mode: .release(tag: "v\(version)", publishedAt: "2026-11-24T10:00:00Z", body: ""))
             let model = AppModel(
                 credentialStore: SnapshotCredentials(),
@@ -437,7 +438,7 @@ struct RenderUpdateSnapshots {
             let model = AppModel(
                 credentialStore: SnapshotCredentials(signedIn: false), defaults: defaults,
                 paths: AppPaths(baseDirectory: root.appendingPathComponent("Support-readme-setup")),
-                system: system, runningVersion: "2.0.0",
+                system: system, runningVersion: version,
                 updateClock: { clockDate }, openURL: { _ in },
                 updateTransport: SnapshotTransport(mode: .offline).makeTransport()
             )
@@ -465,11 +466,11 @@ struct RenderUpdateSnapshots {
             defer { defaults.removePersistentDomain(forName: suite) }
 
             let notes = [
-                "• 连接概览分别显示 Finder 和本机 WebDAV 的状态。",
-                "• 挂载检查改在后台进行，等待时仍能操作窗口。",
-                "• 更早检测本机服务，验证进程和目录后再报告就绪。"
+                "• Finder 和 WebDAV 恢复 1.2.2 的大文件读取设置。",
+                "• 区分大小限制、访问被拒绝和请求过于频繁。",
+                "• 保留原有账号、端口、挂载目录和缓存偏好。"
             ].joined(separator: "\n")
-            let transport = SnapshotTransport(mode: .release(tag: "v2.0.0", publishedAt: "2026-12-12T00:00:00Z", body: notes))
+            let transport = SnapshotTransport(mode: .release(tag: "v\(version)", publishedAt: "2026-12-12T00:00:00Z", body: notes))
             let system = SystemServices(
                 mountTable: fakeMountTable,
                 unmount: URL(fileURLWithPath: "/usr/bin/true"),
@@ -480,7 +481,7 @@ struct RenderUpdateSnapshots {
                 defaults: defaults,
                 paths: paths,
                 system: system,
-                runningVersion: "1.3.0",
+                runningVersion: "2.0.0",
                 updateClock: { Date(timeIntervalSince1970: 1_797_038_400) },
                 openURL: { _ in },
                 updateTransport: transport.makeTransport()
@@ -491,8 +492,8 @@ struct RenderUpdateSnapshots {
             await model.bootstrapReadmeFixture(cacheBytes: 0, logs: [])
             await model.checkForUpdatesManually()
 
-            guard model.availableUpdate?.version == "2.0.0" else {
-                throw NSError(domain: "Snapshots", code: 31, userInfo: [NSLocalizedDescriptionKey: "README update card fixture did not find v2.0.0"])
+            guard model.availableUpdate?.version == version else {
+                throw NSError(domain: "Snapshots", code: 31, userInfo: [NSLocalizedDescriptionKey: "README update card fixture did not find v\(version)"])
             }
 
             let cardView = ContentView(model: model)

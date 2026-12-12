@@ -4,7 +4,7 @@ QuarkFS 的 SwiftUI 控制面板、缓存安全边界、钥匙串封装、Infuse
 
 ## 1. rclone 与 Quark Drive 后端
 
-QuarkFS 在校验过的固定版本上游源码副本上设置本项目的客户端标识，原生请求不声明浏览器页面来源。Quark 读取路径新增分段完整性检查和有限的同身份重试，VFS 遵循终止错误；修改前后源码均校验 SHA-256，发布前离线核对引擎默认值。实现见 Scripts/engine-profile.py、Scripts/engine-integrity.py 与 Engine/；未更改上游版权与许可证。随包附有固定提交的 rclone 原始许可证（发行包 Documentation/rclone-COPYING）；仓库副本位于 Resources/ThirdParty/rclone-COPYING。
+引擎默认标识和扫码登录标识为 QuarkFS。文件引擎使用 1.2.2 的夸克桌面版 User-Agent，保留固定版本上游 Drive API 的 Origin 和 Referer。Quark 读取路径新增分段完整性检查和有限的同身份重试，VFS 遵循终止错误；修改前后源码均校验 SHA-256，发布前离线核对引擎默认值。实现见 Scripts/engine-profile.py、Scripts/engine-integrity.py 与 Engine/；未更改上游版权与许可证。随包附有固定提交的 rclone 原始许可证（发行包 Documentation/rclone-COPYING）；仓库副本位于 Resources/ThirdParty/rclone-COPYING。
 
 - 项目：[rclone/rclone](https://github.com/rclone/rclone)
 - Quark 后端讨论：[PR #9662 — quark: add Quark Drive backend](https://github.com/rclone/rclone/pull/9662)

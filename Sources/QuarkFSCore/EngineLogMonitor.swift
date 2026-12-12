@@ -5,6 +5,8 @@ import Foundation
 /// fails while QuarkFS still reports the connection as ready.
 public enum EngineIssue: Hashable, Sendable {
     case downloadSizeLimit(file: String?)
+    case accessDenied(file: String?)
+    case rateLimited(file: String?)
     case loginExpired
     case repeatedReadFailures(file: String?)
     case incompleteRead(file: String?)
@@ -13,6 +15,10 @@ public enum EngineIssue: Hashable, Sendable {
         switch self {
         case .downloadSizeLimit(let file):
             "夸克拒绝下载\(file.map { "“\($0)”" } ?? "该文件")：下载大小限制（代码 23018）。请在夸克官方应用确认此文件是否可读取。"
+        case .accessDenied(let file):
+            "夸克拒绝读取\(file.map { "“\($0)”" } ?? "该文件")（403）。请在夸克官方应用确认能否打开。"
+        case .rateLimited(let file):
+            "读取\(file.map { "“\($0)”" } ?? "文件")时请求过于频繁（429）。请暂停播放或扫描，稍后再试。"
         case .loginExpired:
             "夸克登录已失效，请在“组件与账号”中退出登录后重新扫码"
         case .incompleteRead(let file):
@@ -39,6 +45,14 @@ public enum EngineIssue: Hashable, Sendable {
         if lowercased.contains("require login") || hasToken("http_status=401", in: lowercased)
             || hasToken("code=31001", in: lowercased) {
             return .loginExpired
+        }
+        // A specific provider code takes precedence over a generic status.
+        // Keep the prefix attached so unrelated status text cannot trigger it.
+        if lowercased.contains("quark ") {
+            for prefix in ["quark content http_status=", "quark http error: http_status=", "quark api error: status="] {
+                if hasToken(prefix + "403", in: lowercased) { return .accessDenied(file: file) }
+                if hasToken(prefix + "429", in: lowercased) { return .rateLimited(file: file) }
+            }
         }
         if lowercased.contains("quarkfs incomplete read") {
             return .incompleteRead(file: file)

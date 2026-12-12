@@ -30,10 +30,13 @@ import (
 )
 
 const (
-	fileSize int64 = 5<<30 + 123
-	boundary int64 = 1<<32 - 32768
-	span     int64 = 524329
-	cut      int64 = 131095
+	// Deliberately different from the built-in default. The Swift tests pin
+	// the app's exact 1.2.2 value, here we check propagation on every request.
+	fileAgent       = "QuarkFS-Test/1.2.2 (desktop fixture)"
+	fileSize  int64 = 5<<30 + 123
+	boundary  int64 = 1<<32 - 32768
+	span      int64 = 524329
+	cut       int64 = 131095
 )
 
 func fixtureBytes(at, n int64) []byte {
@@ -58,7 +61,9 @@ func newRangeFixture(t *testing.T, mode string, size int64) (*Object, *rangeFixt
 		count := fixture.gets.Add(1)
 		cacheCase := strings.HasPrefix(mode, "cache")
 		replaced := cacheCase && mode != "cacheHealthy" && count > 1
-		assert.Equal(t, "QuarkFS", r.UserAgent())
+		assert.Equal(t, fileAgent, r.UserAgent())
+		assert.Empty(t, r.Header.Get("Origin"))
+		assert.Empty(t, r.Header.Get("Referer"))
 		assert.Equal(t, http.MethodGet, r.Method)
 		assert.Empty(t, r.Header.Get("Cookie"))
 		if mode == "refused" {
@@ -186,7 +191,10 @@ func newRangeFixture(t *testing.T, mode string, size int64) (*Object, *rangeFixt
 	}))
 	t.Cleanup(content.Close)
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		assert.Equal(t, "QuarkFS", r.UserAgent())
+		assert.Equal(t, fileAgent, r.UserAgent())
+		assert.Equal(t, "https://pan.quark.cn", r.Header.Get("Origin"))
+		assert.Equal(t, "https://pan.quark.cn/", r.Header.Get("Referer"))
+		assert.Equal(t, "synthetic=loopback-only", r.Header.Get("Cookie"))
 		if r.URL.Path == "/1/clouddrive/file/sort" {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = fmt.Fprintf(w, `{"status":200,"code":0,"data":{"list":[{"fid":"sample","pdir_fid":"0","file_name":"fixture.mp4","file":true,"size":%d,"updated_at":1700000000000}]}}`, size)
@@ -207,7 +215,10 @@ func newRangeFixture(t *testing.T, mode string, size int64) (*Object, *rangeFixt
 		case "api429":
 			w.WriteHeader(429)
 			return
-		case "apiLimit":
+		case "apiLimit", "apiLimit403":
+			if mode == "apiLimit403" {
+				w.WriteHeader(http.StatusForbidden)
+			}
 			_, _ = io.WriteString(w, `{"status":403,"code":23018,"message":"refused"}`)
 			return
 		}
@@ -218,7 +229,7 @@ func newRangeFixture(t *testing.T, mode string, size int64) (*Object, *rangeFixt
 	original := currentEndpoints
 	currentEndpoints.Drive = api.URL
 	t.Cleanup(func() { currentEndpoints = original })
-	cfg := configmap.Simple{"cookie": obscure.MustObscure("synthetic=loopback-only"), "user_agent": "QuarkFS"}
+	cfg := configmap.Simple{"cookie": obscure.MustObscure("synthetic=loopback-only"), "user_agent": fileAgent}
 	f, err := newFs(context.Background(), "fixture", "", cfg)
 	require.NoError(t, err)
 	require.NoError(t, f.dirCache.FindRoot(context.Background(), false))
@@ -239,7 +250,7 @@ func TestQuarkFSRange(t *testing.T) {
 		{"ignore", 1, 0, false}, {"shift", 1, 0, false}, {"wrongSize", 1, 0, false}, {"wrongEnd", 1, 0, false},
 		{"noRange", 1, 0, false}, {"shortLength", 1, 0, false}, {"gzip", 1, 0, false},
 		{"refused", 1, 0, false}, {"retryAfter", 1, 0, false}, {"ambiguous", 1, 0, false},
-		{"api401", 0, 0, false}, {"api403", 0, 0, false}, {"api429", 0, 0, false}, {"apiLimit", 0, 0, false},
+		{"api401", 0, 0, false}, {"api403", 0, 0, false}, {"api429", 0, 0, false}, {"apiLimit", 0, 0, false}, {"apiLimit403", 0, 0, false},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
 			obj, fixture := newRangeFixture(t, tc.mode, fileSize)
@@ -256,6 +267,9 @@ func TestQuarkFSRange(t *testing.T) {
 			} else {
 				require.Error(t, err)
 				require.True(t, fserrors.IsNoLowLevelRetryError(err), err.Error())
+				if strings.HasPrefix(tc.mode, "apiLimit") {
+					require.ErrorContains(t, err, "code=23018")
+				}
 			}
 			require.Equal(t, int32(1), fixture.api.Load())
 			require.Equal(t, tc.requests, fixture.gets.Load())

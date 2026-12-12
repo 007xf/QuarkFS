@@ -5,8 +5,12 @@ import Foundation
 /// the `quark:` remote from it; it holds the obscured cookie and must never be
 /// logged or kept after the app exits.
 public enum RuntimeConfiguration {
-    /// Identifies this independent client. It is not an account or device identifier.
+    /// QR sign-in keeps the native app identity.
     public static let requestUserAgent = "QuarkFS"
+
+    /// The 1.2.2 file profile is shared by Finder and WebDAV. The same
+    /// configured user agent goes to the Drive API and the content server.
+    public static let quarkClientUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 Safari/537.36 Channel/pckk_other_ch"
 
     /// Set the app's own engine options from its persisted settings rather than
     /// inheriting unrelated options from a shell or a previous launch.
@@ -21,7 +25,7 @@ public enum RuntimeConfiguration {
                 NSLocalizedDescriptionKey: "文件系统引擎返回了无法识别的登录信息"
             ])
         }
-        return "[quark]\ntype = quark\ncookie = \(obscuredCookie)\nuser_agent = \(requestUserAgent)\n"
+        return "[quark]\ntype = quark\ncookie = \(obscuredCookie)\nuser_agent = \(quarkClientUserAgent)\n"
     }
 
     /// Writes the configuration atomically via a temporary file created with

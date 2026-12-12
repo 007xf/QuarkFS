@@ -4,22 +4,19 @@ English | [简体中文](README.zh-CN.md)
 
 Browse Quark Drive in Finder or play files through a local WebDAV connection. QuarkFS is an unofficial, **read-only** menu-bar app for **Apple Silicon Macs running macOS 14 or later**. It does not upload, rename, or delete cloud files.
 
-[Download 2.0.0 for Apple Silicon](https://github.com/007xf/QuarkFS/releases/tag/v2.0.0) · [Installation](#quick-start) · [Infuse](#infuse-setup) · [Flayer](#flayer) · [Troubleshooting](#troubleshooting)
+[Download 2.0.1 for Apple Silicon](https://github.com/007xf/QuarkFS/releases/tag/v2.0.1) · [Installation](#quick-start) · [Infuse](#infuse-setup) · [Flayer](#flayer) · [Troubleshooting](#troubleshooting)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/window-dark.png">
-  <img alt="QuarkFS 2.0.0 showing the Finder disk mounted at /Users/you/Quark and the local WebDAV service ready on 127.0.0.1:8686" src="docs/images/window-light.png" width="826">
+  <img alt="QuarkFS 2.0.1 showing the Finder disk mounted at /Users/you/Quark and the local WebDAV service ready on 127.0.0.1:8686" src="docs/images/window-light.png" width="826">
 </picture>
 
 _Connection overview, rendered from the native window with sample data. The interface is in Simplified Chinese; the labels below match the app._
 
-## What's new in 2.0.0 (build 1)
+## What's new in 2.0.1 (build 1)
 
-- **Two independent connections.** Open a mounted folder, unmount it, or start and stop WebDAV from one page. Expand `挂载设置` for the folder and `连接设置` for the port. The main window no longer requires scrolling through logs and settings to find these controls.
-- **A sidebar for maintenance.** Check disk usage, change cache policy, manage the account, or search the last 120 activity entries, newest first. The update command opens the updates page directly.
-- **The window stays responsive during mount checks.** QuarkFS reads the mount table in the background. If the result is incomplete or the folder changes, the app stops the operation rather than assume the folder is free.
-- **Less waiting when starting WebDAV.** QuarkFS checks the local listener sooner. It still verifies the process and reads the root directory before reporting that a player can connect. This change does not increase network throughput.
-- **Same engine and connection settings as 1.3.0.** The account, port, mount folder, cache preferences and in-app shortcuts stay in place. Build numbers restart at 1 for this release; the update check compares release versions, so 2.0.0 is newer than 1.3.0 (build 9).
+- **Large file compatibility.** Finder and WebDAV use the same Quark desktop user agent as 1.2.2 to request download links and read files. QR login, account settings and byte-range verification are unchanged.
+- **Clearer read errors.** QuarkFS distinguishes file size limits (23018), access denied (403), rate limiting (429) and expired logins. A service refusal ends the read. Temporary interruptions can still resume when the file version and remaining range match.
 
 Use only files you are authorised to read. QuarkFS reports provider limits, including size restrictions. A healthy local connection does not mean the provider will allow every file. See [large files](#large-files).
 
@@ -29,7 +26,7 @@ Use only files you are authorised to read. QuarkFS reports provider limits, incl
 
 ### Use the release package
 
-1. From [v2.0.0](https://github.com/007xf/QuarkFS/releases/tag/v2.0.0), download `QuarkFS-2.0.0-macOS-arm64.zip` and its `.sha256` file into the same folder. Run `shasum -a 256 -c QuarkFS-2.0.0-macOS-arm64.zip.sha256` there before installing. Stop if the checksum does not match.
+1. From [v2.0.1](https://github.com/007xf/QuarkFS/releases/tag/v2.0.1), download `QuarkFS-2.0.1-macOS-arm64.zip` and its `.sha256` file into the same folder. Run `shasum -a 256 -c QuarkFS-2.0.1-macOS-arm64.zip.sha256` there before installing. Stop if the checksum does not match.
 2. Upgrading? Stop playback, unmount in QuarkFS, then **quit** the app. Unzip and move `QuarkFS.app` into Applications, replacing the old copy. Keep backups zipped so Spotlight finds only one app.
 3. The app is **ad-hoc signed, not Developer ID signed or notarized**. If you trust and have verified the release but Gatekeeper blocks it, try opening once. On macOS 15 or later, use System Settings → Privacy & Security → **Open Anyway** if offered. On macOS 14, Control-click the app in Finder and choose Open.
 4. Open `连接概览` → `扫码登录` and confirm in the Quark app on your phone. For other login options, see `组件与账号`. Login information is stored in the macOS Keychain. Do not share your login Cookie or copied connection details.
@@ -101,12 +98,12 @@ In a Flayer version with the dedicated QuarkFS source, first sign in to QuarkFS 
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/update-dark.png">
-  <img alt="Example update notice from 1.3.0 to 2.0.0, including plain-text notes and the link to the release" src="docs/images/update-light.png" width="680">
+  <img alt="Example update notice from 2.0.0 to 2.0.1, including plain-text notes and the link to the release" src="docs/images/update-light.png" width="680">
 </picture>
 
 ### Large files
 
-QuarkFS identifies itself as an independent application. File access depends on the permissions and size limits that Quark applies to your account and this application. Some files that opened in earlier versions may no longer be available through QuarkFS.
+In 2.0.1, file requests use the Quark desktop user agent from 1.2.2. QR login still identifies as QuarkFS. Quark determines which files your account can read.
 
 If Quark refuses a file (code 23018), the connection area, menu bar and activity log show its name and the reason. Check the official Quark app for supported ways to open it. If the error says your login has expired, sign out under “Components & account” and scan the QR code again.
 

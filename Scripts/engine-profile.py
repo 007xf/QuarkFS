@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 PRISTINE = "9e3cebfac5e93d253c5e99f87cd6c219c5b8e68b3b5365ea8577b97248a274f8"
-PREPARED = "7ae9f34dd4730d32fda126fb1328250078468dc6c7b5bc4cc21492285884df43"
+PREPARED = "de1ef6fb057ba496676c4b9499a4e7501471106df72b26cbc612bf5cd260e418"
 IDENTITY = "QuarkFS"
 
 
@@ -27,12 +27,10 @@ def prepared(data):
         if count != 1:
             raise ValueError("pinned provider structure did not match the reviewed profile")
     transform(r'^(\s*defaultUserAgent[ \t]*=[ \t]*)"[^"\n]+"$', lambda m: m[1] + '"' + IDENTITY + '"')
-    # Native requests have no browser origin or referring page. The isolated
-    # QR and file transports still keep normal accept, auth and cookie handling.
+    # Keep QR login native. Preserve the pinned Drive API Origin and Referer
+    # used in 1.2.2. The content client is separate and gets neither header.
     transform(r'^\treq\.Header\.Set\("Origin", [^\n]+\)\n', lambda _: '\treq.Header.Set("User-Agent", defaultUserAgent)\n')
     transform(r'^\treq\.Header\.Set\("Referer", [^\n]+\)\n', lambda _: '')
-    transform(r'^\tsrv\.SetHeader\("Origin", [^\n]+\)\n', lambda _: '')
-    transform(r'^\tsrv\.SetHeader\("Referer", [^\n]+\)\n', lambda _: '')
     out = text.encode("utf-8")
     if digest(out) != PREPARED:
         raise ValueError("provider output digest did not match")

@@ -212,6 +212,21 @@ func runWebDAVInteropChecks() async throws {
            && EngineIssue.classify("backend: code=31001") == .loginExpired, "exact provider refusals keep their existing distinct diagnoses")
 
 
+    verify(EngineIssue.classify("ERROR : Movies/test.mkv: quark content http_status=403") == .accessDenied(file: "test.mkv")
+           && EngineIssue.classify("quark API error: status=403 code=123") == .accessDenied(file: nil),
+           "content and Drive API refusals keep a separate diagnosis")
+    verify(EngineIssue.classify("quark HTTP error: http_status=429: EOF") == .rateLimited(file: nil)
+           && EngineIssue.classify("quark API error: status=429 code=123") == .rateLimited(file: nil),
+           "rate limiting is distinct from access denial")
+    verify(EngineIssue.classify("quark HTTP error: http_status=403 status=403 code=23018") == .downloadSizeLimit(file: nil)
+           && EngineIssue.classify("quark HTTP error: http_status=403 status=403 code=31001") == .loginExpired,
+           "specific service errors take precedence over the HTTP status")
+    verify(EngineIssue.classify("ERROR : Movies/quark content http_status=403.mkv: timeout") == nil
+           && EngineIssue.classify("quark content http_status=4290") == nil
+           && EngineIssue.classify("quark HTTP error: http_status=500 message=other http_status=403") == nil
+           && EngineIssue.classify("local request: http_status=403") == nil,
+           "filenames, longer codes and unrelated local errors cannot trigger a refusal")
+
     reportInteropChecks(checks, failures: failures)
 }
 

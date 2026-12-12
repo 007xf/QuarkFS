@@ -9,7 +9,7 @@ DIRECT = "vfs/read.go"
 ITEM = "vfs/vfscache/item.go"
 INPUT = {
     ITEM: "e564a00d5614b08fa6f9a0a5d78117a01472010bc2d9523408c7cdcf344bfd68",
-    PROVIDER: "7ae9f34dd4730d32fda126fb1328250078468dc6c7b5bc4cc21492285884df43",
+    PROVIDER: "de1ef6fb057ba496676c4b9499a4e7501471106df72b26cbc612bf5cd260e418",
     CACHE: "acfa01f7d84f861c123d2223513fb1db8f23c049991a0d2179be96d69da0cc98",
     DIRECT: "f9dc94edf15beee16885176f7ae0490d7cbd858a5841e505e6c502f28a40db56",
 }
@@ -141,11 +141,11 @@ def prepare(root):
 OUTPUT = {
     ITEM: "011147bc9bd20e63769c37eb8b27b1576a906ff4be694190306ad815e36f8218",
     "vfs/vfscache/quarkfs_cache.go": "49dcf26813e9a9e18b368399265b1cec387f4a276f890bc9c17920e44a1cdb52",
-    PROVIDER: "ac0487897811e73bbe58573f18f11b1935b4d887f39ae02c47ebacf9323cd4da",
+    PROVIDER: "35d5b6077cb1140110f4cc5dcf15d73e64811b313f8c0439ed43d165868924e7",
     CACHE: "04a0caaf381845f84e3f7bfcca89c981565bbd85604ce8447b9f531582874e4b",
     DIRECT: "3223c6ff50fd50890f5f233332e479e63b1e5508f0eade0ba9244f4c1c6b91ce",
     "backend/quark/quarkfs_read.go": "b24dc5cabd351566a679a0e5ade610b4cbec4aa7cdf7baf4e8f4873224e4e470",
-    "backend/quark/quarkfs_read_test.go": "a5037a72c065983324329ade933e1f63baf28fce797296142b2cd5ab3a5a27a0",
+    "backend/quark/quarkfs_read_test.go": "ee1bd77772c1097e3a49a4a81f7762e60009fa5d441e4d00189db50f3eb3be61",
 }
 
 

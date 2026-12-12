@@ -96,6 +96,7 @@ mkdir -p "$APP_DIR/Contents/Resources/Documentation/docs/decisions"
 cp "$PROJECT_DIR"/docs/{architecture,ENGINE-PROFILE}.md "$APP_DIR/Contents/Resources/Documentation/docs/"
 cp "$PROJECT_DIR/docs/decisions/0001-keep-native-control-and-engine.md" \
    "$PROJECT_DIR/docs/decisions/0002-bound-provider-media-reads.md" \
+   "$PROJECT_DIR/docs/decisions/0003-drive-request-compatibility.md" \
    "$APP_DIR/Contents/Resources/Documentation/docs/decisions/"
 mkdir -p "$APP_DIR/Contents/Resources/Documentation/docs/images"
 cp "$PROJECT_DIR"/docs/images/{window,menubar,update}-{light,dark}.png "$APP_DIR/Contents/Resources/Documentation/docs/images/"

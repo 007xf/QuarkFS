@@ -26,11 +26,14 @@ private final class IdentityFixtureProtocol: URLProtocol {
 }
 
 func runRequestIdentityChecks() async throws {
-    let expected = "[quark]\ntype = quark\ncookie = nonsecret-fixture\nuser_agent = QuarkFS\n"
+    // Captured independently from the 1.2.2 engine configuration.
+    let quarkPCUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 Safari/537.36 Channel/pckk_other_ch"
+    let expected = "[quark]\ntype = quark\ncookie = nonsecret-fixture\nuser_agent = \(quarkPCUserAgent)\n"
     guard try RuntimeConfiguration.text(obscuredCookie: "nonsecret-fixture") == expected else {
-        throw IdentityCheckError("runtime request identity is not the public QuarkFS identity")
+        throw IdentityCheckError("file request profile differs from 1.2.2")
     }
-    let inherited = ["PATH": "/usr/bin", "LANG": "C", "RCLONE_DRY_RUN": "true", "rclone_log_level": "DEBUG"]
+    let inherited = ["PATH": "/usr/bin", "LANG": "C", "RCLONE_DRY_RUN": "true", "rclone_log_level": "DEBUG",
+                     "RCLONE_CONFIG_QUARK_USER_AGENT": "stale", "RCLONE_QUARK_USER_AGENT": "stale"]
     guard RuntimeConfiguration.engineEnvironment(inheriting: inherited) == ["PATH": "/usr/bin", "LANG": "C"] else {
         throw IdentityCheckError("launch inherited stale engine options")
     }
@@ -45,5 +48,5 @@ func runRequestIdentityChecks() async throws {
         _ = try await QuarkLoginClient(configuration: config).start()
         throw IdentityCheckError("a denied login must not be reported as successful")
     } catch QuarkLoginError.httpStatus(403) {}
-    print("PASS: truthful identity, service refusal, legacy preferences (offline)")
+    print("PASS: 1.2.2 file profile, native QR identity, service refusal, legacy preferences (offline)")
 }

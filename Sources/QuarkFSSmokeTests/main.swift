@@ -374,10 +374,10 @@ let roundtrip = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().e
 check(roundtrip == custom, "自定义连接设置应可持久化")
 check(AppSettings(infusePort: 0).infusePort == 8686, "无效端口不能传入引擎")
 
-// The engine and QR transport share the public app identity (see the offline identity gate).
+// Exact file and QR request headers are checked by runRequestIdentityChecks().
 let runtimeConfigText = try RuntimeConfiguration.text(obscuredCookie: "obscured-value")
-check(runtimeConfigText == "[quark]\ntype = quark\ncookie = obscured-value\nuser_agent = QuarkFS\n",
-      "运行配置只使用 QuarkFS 自身标识")
+check(runtimeConfigText == "[quark]\ntype = quark\ncookie = obscured-value\nuser_agent = \(RuntimeConfiguration.quarkClientUserAgent)\n",
+      "文件引擎必须使用 1.2.2 的桌面版标识")
 for invalid in ["", "line\nuser_agent = other", "with space"] {
     do {
         _ = try RuntimeConfiguration.text(obscuredCookie: invalid)

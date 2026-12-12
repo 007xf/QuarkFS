@@ -191,6 +191,14 @@ struct AppBehaviorChecks {
         monitor.cancel()
         await monitor.value
         try require(secondFileReported, "the cause for one file must not hide another file's failure")
+        for cause in [EngineIssue.accessDenied(file: "denied.mp4"), .rateLimited(file: "denied.mp4")] {
+            let check = model.monitorEngineLog(EngineLogTail(url: file), source: "provider", interval: .milliseconds(1),
+                read: { _ in [cause, .repeatedReadFailures(file: "denied.mp4")] }, isCurrent: { true })
+            let causePreserved = await waitUntil { model.readIssue == cause.message }
+            check.cancel()
+            await check.value
+            try require(causePreserved, "a generic error for the same file must not hide the provider response")
+        }
         var publications = 0
         let subscription = model.$logs.dropFirst().sink { _ in publications += 1 }
         model.appendEngineOutput((0..<512).map { "line-\($0)" }.joined(separator: "\n"))
@@ -377,8 +385,8 @@ struct AppBehaviorChecks {
                         && configLines.contains("cookie = \(fixtureObscured("test-only-cookie"))"),
                         "runtime config names the quark remote and carries the obscured Keychain cookie")
             try require(try permissions(of: paths.runtimeConfig) == 0o600, "runtime config is readable only by the user")
-            try require(configLines.contains("user_agent = QuarkFS"),
-                        "the running engine config identifies the application truthfully")
+            try require(configLines.contains("user_agent = \(RuntimeConfiguration.quarkClientUserAgent)"),
+                        "WebDAV uses the 1.2.2 file request profile")
             try require(configLines.count == 4, "runtime config contains only the remote type, cookie and user agent")
             try require(model.preflight.hasCompletedCheck, "the first live preflight resolves setup visibility")
             let webDAVSample = paths.infuseCacheDirectory.appendingPathComponent("sample")
@@ -789,6 +797,8 @@ struct AppBehaviorChecks {
             try FileManager.default.removeItem(at: neverReady)
             await model.mount()
             try require(await waitUntil { model.status == .mounted }, "the simulated mount becomes ready")
+            try require(try runtimeConfigLines(paths).contains("user_agent = \(RuntimeConfiguration.quarkClientUserAgent)"),
+                        "Finder uses the same 1.2.2 file request profile as WebDAV")
             model.unmount()
             try require(await waitUntil { !model.isBusy && model.status != .unmounting }, "the unmount finishes")
             try await Task.sleep(for: .milliseconds(2500))

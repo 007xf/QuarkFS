@@ -1634,6 +1634,8 @@ final class AppModel: ObservableObject {
                     if !reported.contains(.loginExpired) || issue == .loginExpired {
                         if case .repeatedReadFailures(let file) = issue,
                            reported.contains(.downloadSizeLimit(file: file)) ||
+                           reported.contains(.accessDenied(file: file)) ||
+                           reported.contains(.rateLimited(file: file)) ||
                            reported.contains(.incompleteRead(file: file)) {
                             // Only a known cause for the same file takes precedence.
                         } else {

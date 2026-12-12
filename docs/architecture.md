@@ -1,7 +1,7 @@
-# Architecture and verification (2.0.0)
-## 2.0.0: control-plane changes
+# Architecture and verification (2.0.1)
+## File requests and connection management
 
-The dashboard presents two independent states: Finder mount and authenticated local WebDAV. Joining a folder and reading media still go through the same pinned Go engine as 1.3.0. The Swift control process owns status, orchestration and cancellation; it does not proxy media bytes.
+The dashboard presents two independent states: Finder mount and authenticated local WebDAV. Finder and WebDAV use the same pinned upstream revision as 1.3.0. Version 2.0.1 restores the file request headers from 1.2.2. The Swift control process owns status, orchestration and cancellation; it does not proxy media bytes.
 
 * **Finder.** A serial `MountTableProbe` moves the mount command off the main actor. Only overlapping, same-generation preflight checks can share work. The command has a 15-second cap, and the 30-second confirmation budget includes time spent waiting for a probe. Cancellation and late replies cannot update a newer operation. An incomplete mount table is unknown, not proof of an empty path. Cleanup checks ownership again and validates the pinned cache directory before removal.
 * **WebDAV.** Before the listener is bound, `WebDAVReadiness` checks ownership again after 20, 30, 60 and 120 ms, then every 150 ms. These shorter delays do not send more HTTP requests. Binding has a 10-second budget; the health phase gets a separate 22 seconds. Verify ownership before and after the authenticated Depth:1 probe, accept only a successful listing of the intended root, and do not replay a rejected request.
@@ -20,8 +20,8 @@ After: the same process boundaries and public interfaces. Log file → backgroun
 | Command transport | Refactor bounded independent pipe drains; keep complete values for normal calls and explicit oversize failure. This is not used for media data | `--process-only`, including real process adoption/exit and exact output boundaries |
 | Local WebDAV health/owner hints | Refactor precise status/namespace/root checks. Retain auth, loopback and conservative per-player concurrency | `--interop-only`, full behavior and synthetic engine HTTP |
 | Cache manager/mount options | Retain sparse/hard-link accounting, distinct policies and safe path validation | `--cache-policy-only`, script checks, three-engine-profile fixture |
-| Account and persisted state | Retain Keychain/settings keys, old optional records and cache paths. Identify as QuarkFS, and surface service refusals | Offline request identity, migration/record fixtures; never real credentials |
-| Go engine, packages, updates | Keep the pinned upstream and native identity, validate ranges and resume conditionally; verify checksums/profile/license | Engine profile checks, Mach-O + codesign, extract/verify final ZIP |
+| Account and persisted state | Retain Keychain/settings keys, old optional records and cache paths. Keep QR login as QuarkFS and surface service refusals | Offline request identity, migration/record fixtures; never real credentials |
+| Go engine, packages, updates | Use the 1.2.2 file profile on the pinned engine, validate ranges and resume conditionally | Engine profile checks, Mach-O + codesign, extract/verify final ZIP |
 
 ### Boundaries and ownership
 
@@ -46,6 +46,6 @@ Use an isolated writable checkout and test home. Do not mount the user's drive o
 3. `zsh "Scripts/04 检查应用行为.command"` (use `--login-only` or `--diagnostics-only` to isolate a failure; `--diagnostics-metrics` prints measured activity). Then `zsh "Scripts/06 检查单实例.command"` and `zsh Tests/QuarkFSCoreTests/ScriptChecks.zsh`.
 4. `zsh "Scripts/03 生成发布包.command"` builds the pinned engine and runs the app packaging gates. Verify the ZIP's separately generated checksum, extract into a new directory and run `codesign --verify --deep --strict` plus `python3 Tests/QuarkFSCoreTests/ReleaseContractChecks.py /path/to/QuarkFS.app`. Test the packaged engine using `python3 Tests/QuarkFSCoreTests/EngineIntegration.py /path/to/QuarkFS.app/Contents/Resources/Engine/rclone` (synthetic local files).
 5. Run `zsh "Scripts/04 检查应用行为.command" --mount-deadline` for the real-clock deadline case. The default behavior suite already covers mount races, path changes and the heartbeat check. The core interop tests exercise the WebDAV readiness clock and cancellation.
-6. Run `python3 -I -B Tests/QuarkFSCoreTests/ReleaseArchiveChecks.py /path/to/QuarkFS-2.0.0-macOS-arm64.zip "$ZIP_SHA256" --exercise-engine "$ENGINE_SHA256"` using trusted release and engine digests. Omit the last two arguments for a static check without running the engine.
+6. Run `python3 -I -B Tests/QuarkFSCoreTests/ReleaseArchiveChecks.py /path/to/QuarkFS-2.0.1-macOS-arm64.zip "$ZIP_SHA256" --exercise-engine "$ENGINE_SHA256"` using trusted release and engine digests. Omit the last two arguments for a static check without running the engine.
 7. Benchmark cold and warm states separately. Local service timing and HTTP body size are not cloud transfer speed. An ad hoc signature is not Developer ID/notarization.
-See [ADR 0001](decisions/0001-keep-native-control-and-engine.md), [ADR 0002](decisions/0002-bound-provider-media-reads.md) and [engine provenance](ENGINE-PROFILE.md).
+See [ADR 0001](decisions/0001-keep-native-control-and-engine.md), [ADR 0002](decisions/0002-bound-provider-media-reads.md), [ADR 0003](decisions/0003-drive-request-compatibility.md) and [engine provenance](ENGINE-PROFILE.md).
