@@ -90,10 +90,11 @@ func enginePlans(_ settings: AppSettings) -> [(name: String, arguments: [String]
 // Exact values and one occurrence per flag prevent a second argument from
 // overriding the intended size, mode or age.
 let expectedProfiles: [(profile: CacheProfile, mountMode: String, mountBuffer: String,
-                        mountReadAhead: String?, mountLimit: String?, webDAVLimit: String)] = [
-    (.zeroResidual, "off", "256M", nil, nil, "2G"),
-    (.balanced, "full", "16M", "256M", "5G", "5G"),
-    (.performance, "full", "16M", "512M", "20G", "20G")
+                        mountReadAhead: String?, mountStreams: String?, mountLimit: String?,
+                        webDAVBuffer: String, webDAVReadAhead: String, webDAVStreams: String, webDAVLimit: String)] = [
+    (.zeroResidual, "off", "256M", nil, nil, nil, "16M", "32M", "2", "2G"),
+    (.balanced, "full", "16M", "256M", "4", "5G", "32M", "128M", "4", "5G"),
+    (.performance, "full", "16M", "512M", "4", "20G", "32M", "256M", "4", "20G")
 ]
 check(expectedProfiles.map(\.profile) == CacheProfile.allCases, "每个缓存策略都必须有参数检查")
 for expected in expectedProfiles {
@@ -110,8 +111,10 @@ for expected in expectedProfiles {
             ("--vfs-cache-mode", expected.mountMode),
             ("--buffer-size", expected.mountBuffer),
             ("--vfs-read-ahead", expected.mountReadAhead),
-            ("--vfs-read-chunk-size", "64M"),
-            ("--vfs-read-chunk-size-limit", "512M"),
+            ("--vfs-read-chunk-size", "16M"),
+            ("--vfs-read-chunk-size-limit", "64M"),
+            ("--vfs-read-chunk-streams", expected.mountStreams),
+            ("--dir-cache-time", "30m"),
             ("--vfs-cache-max-size", expected.mountLimit),
             ("--vfs-cache-poll-interval", expected.mountLimit.map { _ in "15s" }),
             ("--vfs-cache-max-age", expected.mountLimit.map { _ in configuredAge })
@@ -119,12 +122,12 @@ for expected in expectedProfiles {
 
         checkOptions([
             ("--vfs-cache-mode", "full"),
-            ("--buffer-size", "16M"),
-            ("--vfs-read-ahead", "0"),
+            ("--buffer-size", expected.webDAVBuffer),
+            ("--vfs-read-ahead", expected.webDAVReadAhead),
             ("--vfs-read-chunk-size", "16M"),
-            ("--vfs-read-chunk-size-limit", "256M"),
-            ("--vfs-read-chunk-streams", nil),
-            ("--dir-cache-time", "10m"),
+            ("--vfs-read-chunk-size-limit", "64M"),
+            ("--vfs-read-chunk-streams", expected.webDAVStreams),
+            ("--dir-cache-time", "30m"),
             ("--vfs-cache-max-size", expected.webDAVLimit),
             ("--vfs-cache-poll-interval", "15s"),
             ("--vfs-cache-max-age", expected.profile == .zeroResidual ? "60s" : configuredAge)

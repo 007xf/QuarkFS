@@ -7,11 +7,13 @@ PROVIDER = "backend/quark/quark.go"
 CACHE = "vfs/vfscache/downloaders/downloaders.go"
 DIRECT = "vfs/read.go"
 ITEM = "vfs/vfscache/item.go"
+PARALLEL = "fs/chunkedreader/parallel.go"
 INPUT = {
     ITEM: "e564a00d5614b08fa6f9a0a5d78117a01472010bc2d9523408c7cdcf344bfd68",
     PROVIDER: "de1ef6fb057ba496676c4b9499a4e7501471106df72b26cbc612bf5cd260e418",
     CACHE: "acfa01f7d84f861c123d2223513fb1db8f23c049991a0d2179be96d69da0cc98",
     DIRECT: "f9dc94edf15beee16885176f7ae0490d7cbd858a5841e505e6c502f28a40db56",
+    PARALLEL: "2b3a6aa3160306a97463c51009be92ab340bc275aaeff79daf59adfd8b00c151",
 }
 
 
@@ -66,6 +68,12 @@ func (f *Fs) downloadURLForRead(ctx context.Context, id string, cached bool) (st
     text = change(text, "func (dls *Downloaders) _countErrors(n int64, err error) {",
                   """func (dls *Downloaders) _countErrors(n int64, err error) {
 \tif err != nil && fserrors.IsNoLowLevelRetryError(err) {
+\t\tvar tr interface{ QuarkFSTransient() bool }
+\t\tif errors.As(err, &tr) && tr.QuarkFSTransient() {
+\t\t\tdls._dispatchWaiters()
+\t\t\tdls._closeWaiters(err)
+\t\t\treturn
+\t\t}
 \t\tdls.terminal = err
 \t\tdls._dispatchWaiters()
 \t\tdls._closeWaiters(err)
@@ -83,6 +91,8 @@ func (f *Fs) downloadURLForRead(ctx context.Context, id string, cached bool) (st
 
     files[PROVIDER] = change(files[PROVIDER], "type Object struct {",
                              "type Object struct {\n\tcheckVersion func(string) bool\n\tcachedRead bool")
+    files[PROVIDER] = change(files[PROVIDER], "type Fs struct {",
+                             "type Fs struct {\n\tlinkCache downloadLinkCache")
     text = change(files[CACHE], "\tctx, cancel := context.WithCancel(ctx)",
                   """\tif provider, ok := src.(interface{ QuarkFSGuard(func(string) bool) fs.Object }); ok {
 \t\tvar check func(string) bool
@@ -147,17 +157,48 @@ func (f *Fs) downloadURLForRead(ctx context.Context, id string, cached bool) (st
 \t\titem.mu.Unlock()
 \t\treturn 0, 0, err
 \t}""")
+
+    # Fix two upstream rclone bugs in parallel chunkedreader when multi-stream reads fail:
+    # (1) readFrom returning early on Open/short-ReadFrom never woke WaitWrite in stream.read,
+    # (2) nn, err := stream.read(...) shadowed the named return err in parallel.Read.
+    text = change(files[PARALLEL], "\terr       chan error      // error returned from the read",
+                  "\terr       chan error      // error returned from the read\n\tdone      chan struct{}   // closed after s.err is sent")
+    text = change(text, "\t\terr:    make(chan error, 1),",
+                  "\t\terr:    make(chan error, 1),\n\t\tdone:   make(chan struct{}),")
+    text = change(text, "func (s *stream) readFrom(ctx context.Context) {",
+                  "func (s *stream) readFrom(ctx context.Context) {\n\tdefer func() {\n\t\tclose(s.done)\n\t\ts.cancel()\n\t}()")
+    text = change(text, "\t\t// Wait for a write to happen to read more\n\t\ts.rw.WaitWrite(s.ctx)",
+                  """\t\tselect {
+\t\tcase <-s.done:
+\t\t\tvar tail int
+\t\t\ttail, err = s.rw.Read(p[n:])
+\t\t\ts.readBytes += int64(tail)
+\t\t\tn += tail
+\t\t\tif err != nil && err != io.EOF {
+\t\t\t\treturn n, err
+\t\t\t}
+\t\t\tif n >= len(p) && !s.eof() {
+\t\t\t\treturn n, nil
+\t\t\t}
+\t\t\treturn n, io.EOF
+\t\tdefault:
+\t\t}
+\t\t// Wait for a write to happen to read more
+\t\ts.rw.WaitWrite(s.ctx)""")
+    files[PARALLEL] = change(text, "\t\t// Read from the stream\n\t\tstream := cr.streams[0]\n\t\tnn, err := stream.read(p[n:])",
+                             "\t\t// Read from the stream\n\t\tstream := cr.streams[0]\n\t\tvar nn int\n\t\tnn, err = stream.read(p[n:])")
     return {name: text.encode("utf-8") for name, text in files.items()}
 
 
 OUTPUT = {
     ITEM: "011147bc9bd20e63769c37eb8b27b1576a906ff4be694190306ad815e36f8218",
     "vfs/vfscache/quarkfs_cache.go": "49dcf26813e9a9e18b368399265b1cec387f4a276f890bc9c17920e44a1cdb52",
-    PROVIDER: "307af2845fd8bbe56d20826841d8cde4750088ba4e97d05b26fb292a281ec685",
-    CACHE: "04a0caaf381845f84e3f7bfcca89c981565bbd85604ce8447b9f531582874e4b",
+    PROVIDER: "9e40650fdf470c5dc5d8c88310429c893f241ee3c21ebbcb3bbf1b0954cf5cd7",
+    CACHE: "2baa1bb1745f17825d29794400cb2d01679b35f83ac2ab065df84d3882136539",
     DIRECT: "3223c6ff50fd50890f5f233332e479e63b1e5508f0eade0ba9244f4c1c6b91ce",
-    "backend/quark/quarkfs_read.go": "c62106baf8c36e5887de7c4fded42c9cde42e1d157d1b1613d3139d4f2fabb4b",
-    "backend/quark/quarkfs_read_test.go": "8985e27bcc422cb359cbad7ff50007a717eb42e7db79a5b04bf76b20e159e33f",
+    PARALLEL: "6a9c0439072db567e4ebe0a5c58f686bb316ad3b3ae72b28dec4a8993aa2f98d",
+    "backend/quark/quarkfs_read.go": "4aad8e55bd57e3a45d402d9f9b83bad8330fe054f14c88fd30c7b807561f2ce6",
+    "backend/quark/quarkfs_read_test.go": "3b055d10ae15b0576a0c9c9ce4acc4ceab9bb4d6ddbf84e25f80ace6d37752f6",
 }
 
 

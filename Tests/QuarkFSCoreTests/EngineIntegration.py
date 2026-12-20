@@ -66,8 +66,10 @@ with tempfile.TemporaryDirectory(prefix="QuarkFS-Engine-") as folder:
     (source / "sample.bin").write_bytes(content)
     # Check that the engine accepts the WebDAV flags for each profile with
     # auto-cleanup disabled. The Swift smoke tests check the actual plans.
-    for profile, limit, max_age in [
-        ("zeroResidual", "2G", "60s"), ("balanced", "5G", "24h"), ("performance", "20G", "24h")
+    for profile, buf, ahead, streams, limit, max_age in [
+        ("zeroResidual", "16M", "32M", "2", "2G", "60s"),
+        ("balanced", "32M", "128M", "4", "5G", "24h"),
+        ("performance", "32M", "256M", "4", "20G", "24h"),
     ]:
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
@@ -75,8 +77,9 @@ with tempfile.TemporaryDirectory(prefix="QuarkFS-Engine-") as folder:
         log_file = root / f"WebDAV-{profile}.log"
         args = [engine, "serve", "webdav", str(source), "--config", "/dev/null",
                 "--addr", f"127.0.0.1:{port}", "--read-only", "--vfs-cache-mode", "full",
-                "--buffer-size", "16M", "--vfs-read-ahead", "0",
-                "--vfs-read-chunk-size", "16M", "--vfs-read-chunk-size-limit", "256M", "--dir-cache-time", "10m",
+                "--buffer-size", buf, "--vfs-read-ahead", ahead,
+                "--vfs-read-chunk-size", "16M", "--vfs-read-chunk-size-limit", "64M",
+                "--vfs-read-chunk-streams", streams, "--dir-cache-time", "30m",
                 "--vfs-cache-max-size", limit, "--vfs-cache-poll-interval", "15s", "--vfs-cache-max-age", max_age,
                 "--cache-dir", str(root / f"Cache-{profile}"), "--log-file", str(log_file)] + LOG_OPTIONS
         # Credentials travel in the environment, as QuarkFS passes them.

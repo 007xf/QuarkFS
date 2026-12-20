@@ -36,7 +36,8 @@ const (
 	fileSize  int64 = 5<<30 + 123
 	boundary  int64 = 1<<32 - 32768
 	span      int64 = 524329
-	cut       int64 = 131095
+	cut        int64 = 131095
+	exhaustCut int64 = 65536
 )
 
 func fixtureBytes(at, n int64) []byte {
@@ -175,7 +176,7 @@ func newRangeFixture(t *testing.T, mode string, size int64) (*Object, *rangeFixt
 				return
 			}
 		case "exhaust":
-			n = min(n, cut)
+			n = min(n, exhaustCut)
 		default:
 			if count == 1 {
 				n = min(n, cut)
@@ -281,7 +282,7 @@ func TestQuarkFSRange(t *testing.T) {
 		ok       bool
 	}{
 		{"normal", 1, span, true}, {"resume", 2, span, true}, {"chunked", 2, span, true}, {"zero", 2, span, true},
-		{"recoverBusy", 2, span, true}, {"busy", 3, 0, false}, {"exhaust", 3, 3 * cut, false},
+		{"recoverBusy", 2, span, true}, {"busy", maxContentCalls, 0, false}, {"exhaust", maxContentCalls, maxContentCalls * exhaustCut, false},
 		{"changed", 2, cut, false}, {"lost", 2, cut, false}, {"precondition", 2, cut, false}, {"ignoreResume", 2, cut, false},
 		{"secondDenied", 2, cut, false}, {"none", 1, cut, false}, {"weak", 1, cut, false}, {"badTag", 1, cut, false}, {"twoTags", 1, cut, false},
 		{"ignore", 1, 0, false}, {"shift", 1, 0, false}, {"wrongSize", 1, 0, false}, {"wrongEnd", 1, 0, false},
@@ -441,7 +442,7 @@ func TestQuarkFSVFS(t *testing.T) {
 		requests int32
 		ok       bool
 	}{
-		{"resume", 2, true}, {"changed", 2, false}, {"none", 1, false}, {"refused", 1, false}, {"exhaust", 3, false}, {"apiLimit", 0, false},
+		{"resume", 2, true}, {"changed", 2, false}, {"none", 1, false}, {"refused", 1, false}, {"exhaust", maxContentCalls, false}, {"apiLimit", 0, false},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
 			obj, fx := newRangeFixture(t, tc.mode, fileSize)
@@ -530,6 +531,7 @@ func TestQuarkFSFileVersions(t *testing.T) {
 			if mode == "cacheHealthy" {
 				require.NoError(t, err)
 				require.True(t, bytes.Equal(first, want))
+				require.Equal(t, int32(1), fx.api.Load())
 				require.Equal(t, int32(2), fx.gets.Load())
 				return
 			}
@@ -547,4 +549,312 @@ func TestQuarkFSFileVersions(t *testing.T) {
 			require.True(t, bytes.Equal(fresh, want), "reopening must never join a stale prefix to the new object")
 		})
 	}
+}
+
+func TestQuarkFSLinkCacheAndSingleflight(t *testing.T) {
+	t.Run("coalesceAndReuse", func(t *testing.T) {
+		var apiCalls, gets atomic.Int32
+		release := make(chan struct{})
+		entered := make(chan struct{}, 1)
+		content := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gets.Add(1)
+			var start, end int64
+			_, _ = fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end)
+			n := end - start + 1
+			w.Header().Set("ETag", `"edition-1"`)
+			w.Header().Set("Content-Length", strconv.FormatInt(n, 10))
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, fileSize))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(fixtureBytes(start, n))
+		}))
+		t.Cleanup(content.Close)
+		api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if apiCalls.Add(1) == 1 {
+				select {
+				case entered <- struct{}{}:
+				default:
+				}
+				<-release
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"status":200,"code":0,"data":[{"fid":"sample","download_url":%q}]}`, content.URL+"/video")
+		}))
+		t.Cleanup(api.Close)
+		orig := currentEndpoints
+		currentEndpoints.Drive = api.URL
+		t.Cleanup(func() { currentEndpoints = orig })
+		cfg := configmap.Simple{"cookie": obscure.MustObscure("synthetic=loopback-only"), "user_agent": fileAgent}
+		f, err := newFs(context.Background(), "fixture", "", cfg)
+		require.NoError(t, err)
+		obj := &Object{fs: f, size: fileSize, id: "sample", remote: "fixture.mp4", parentID: rootID}
+
+		const workers = 4
+		var wg sync.WaitGroup
+		errs := make(chan error, workers)
+		for i := range workers {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				start := int64(idx) * 4096
+				r, openErr := obj.Open(context.Background(), &fs.RangeOption{Start: start, End: start + 4095})
+				if openErr != nil {
+					errs <- openErr
+					return
+				}
+				data, readErr := io.ReadAll(r)
+				_ = r.Close()
+				if readErr != nil {
+					errs <- readErr
+					return
+				}
+				if !bytes.Equal(data, fixtureBytes(start, 4096)) {
+					errs <- fmt.Errorf("byte mismatch for worker %d", idx)
+					return
+				}
+				errs <- nil
+			}(i)
+		}
+		<-entered
+		time.Sleep(40 * time.Millisecond)
+		close(release)
+		wg.Wait()
+		close(errs)
+		for e := range errs {
+			require.NoError(t, e)
+		}
+		require.Equal(t, int32(1), apiCalls.Load(), "concurrent opens must share one link lookup")
+		require.Equal(t, int32(workers), gets.Load())
+
+		// A subsequent open within TTL reuses the cached link without calling the API.
+		r, err := obj.Open(context.Background(), &fs.RangeOption{Start: 0, End: 1023})
+		require.NoError(t, err)
+		data, err := io.ReadAll(r)
+		require.NoError(t, r.Close())
+		require.NoError(t, err)
+		require.True(t, bytes.Equal(data, fixtureBytes(0, 1024)))
+		require.Equal(t, int32(1), apiCalls.Load(), "sequential open within TTL must hit link cache")
+		require.Equal(t, int32(workers+1), gets.Load())
+	})
+
+	t.Run("expiredCachedLinkRefreshesOnce", func(t *testing.T) {
+		var apiCalls, gets atomic.Int32
+		content := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gets.Add(1)
+			if r.URL.Path == "/v1" && gets.Load() == 2 {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			var start, end int64
+			_, _ = fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end)
+			n := end - start + 1
+			w.Header().Set("ETag", `"edition-1"`)
+			w.Header().Set("Content-Length", strconv.FormatInt(n, 10))
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, fileSize))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(fixtureBytes(start, n))
+		}))
+		t.Cleanup(content.Close)
+		api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := apiCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"status":200,"code":0,"data":[{"fid":"sample","download_url":%q}]}`, fmt.Sprintf("%s/v%d", content.URL, n))
+		}))
+		t.Cleanup(api.Close)
+		orig := currentEndpoints
+		currentEndpoints.Drive = api.URL
+		t.Cleanup(func() { currentEndpoints = orig })
+		cfg := configmap.Simple{"cookie": obscure.MustObscure("synthetic=loopback-only"), "user_agent": fileAgent}
+		f, err := newFs(context.Background(), "fixture", "", cfg)
+		require.NoError(t, err)
+		obj := &Object{fs: f, size: fileSize, id: "sample", remote: "fixture.mp4", parentID: rootID}
+
+		r1, err := obj.Open(context.Background(), &fs.RangeOption{Start: 0, End: 1023})
+		require.NoError(t, err)
+		_, err = io.ReadAll(r1)
+		require.NoError(t, r1.Close())
+		require.NoError(t, err)
+		require.Equal(t, int32(1), apiCalls.Load())
+
+		// Second open uses cached /v1 -> CDN returns 403 -> invalidates cache, refreshes to /v2 -> succeeds.
+		r2, err := obj.Open(context.Background(), &fs.RangeOption{Start: 1024, End: 2047})
+		require.NoError(t, err)
+		b2, err := io.ReadAll(r2)
+		require.NoError(t, r2.Close())
+		require.NoError(t, err)
+		require.True(t, bytes.Equal(b2, fixtureBytes(1024, 1024)))
+		require.Equal(t, int32(2), apiCalls.Load())
+		require.Equal(t, int32(3), gets.Load())
+	})
+
+	t.Run("nearExpiryQueryParamNotCached", func(t *testing.T) {
+		now := time.Unix(1_700_000_000, 0)
+		require.Zero(t, linkCacheTTL("https://cdn.example/video?Expires=1700000030", now))
+		require.Equal(t, 2*time.Minute, linkCacheTTL("https://cdn.example/video?Expires=1700000180", now))
+		require.Equal(t, maxLinkCacheTTL, linkCacheTTL("https://cdn.example/video?x-oss-expires=1700009000", now))
+		require.Equal(t, defaultLinkCacheTTL, linkCacheTTL("https://cdn.example/video", now))
+		require.False(t, sameResumeScheme("https://edge-a.example/v", "http://edge-b.example/v"))
+		require.True(t, sameResumeScheme("https://edge-a.example/v", "https://edge-b.example/v"))
+	})
+}
+
+func TestQuarkFSCDNEdgeHopResume(t *testing.T) {
+	edgeBTag := `"edition-1"`
+	edgeA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var start, end int64
+		_, _ = fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end)
+		n := end - start + 1
+		w.Header().Set("ETag", `"edition-1"`)
+		w.Header().Set("Content-Length", strconv.FormatInt(n, 10))
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, fileSize))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(fixtureBytes(start, min(n, cut)))
+	}))
+	t.Cleanup(edgeA.Close)
+	edgeB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, `"edition-1"`, r.Header.Get("If-Match"))
+		var start, end int64
+		_, _ = fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end)
+		n := end - start + 1
+		w.Header().Set("ETag", edgeBTag)
+		w.Header().Set("Content-Length", strconv.FormatInt(n, 10))
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, fileSize))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(fixtureBytes(start, n))
+	}))
+	t.Cleanup(edgeB.Close)
+
+	var dispatchCount atomic.Int32
+	balancer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if dispatchCount.Add(1) == 1 {
+			http.Redirect(w, r, edgeA.URL+"/chunk", http.StatusFound)
+			return
+		}
+		http.Redirect(w, r, edgeB.URL+"/chunk", http.StatusFound)
+	}))
+	t.Cleanup(balancer.Close)
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"status":200,"code":0,"data":[{"fid":"sample","download_url":%q}]}`, balancer.URL+"/video")
+	}))
+	t.Cleanup(api.Close)
+	orig := currentEndpoints
+	currentEndpoints.Drive = api.URL
+	t.Cleanup(func() { currentEndpoints = orig })
+	cfg := configmap.Simple{"cookie": obscure.MustObscure("synthetic=loopback-only"), "user_agent": fileAgent}
+	f, err := newFs(context.Background(), "fixture", "", cfg)
+	require.NoError(t, err)
+	obj := &Object{fs: f, size: fileSize, id: "sample", remote: "fixture.mp4", parentID: rootID}
+
+	r, err := obj.Open(context.Background(), &fs.RangeOption{Start: boundary, End: boundary + span - 1})
+	require.NoError(t, err)
+	got, err := io.ReadAll(r)
+	require.NoError(t, r.Close())
+	require.NoError(t, err)
+	require.True(t, bytes.Equal(got, fixtureBytes(boundary, span)), "resuming across CDN edges with identical strong ETag must succeed")
+
+	// Changed ETag on edge B must still fail closed.
+	dispatchCount.Store(0)
+	edgeBTag = `"edition-2"`
+	r2, err := obj.Open(context.Background(), &fs.RangeOption{Start: boundary, End: boundary + span - 1})
+	require.NoError(t, err)
+	_, err = io.ReadAll(r2)
+	require.NoError(t, r2.Close())
+	require.ErrorContains(t, err, "entity changed")
+}
+
+func TestQuarkFSTransientPreservesCacheAndMultiStream(t *testing.T) {
+	var failChunk2 atomic.Bool
+	var apiCalls, gets atomic.Int32
+	const chunkSz = 1 << 20
+	content := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gets.Add(1)
+		var start, end int64
+		_, _ = fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end)
+		if failChunk2.Load() && start >= chunkSz {
+			w.Header().Set("Content-Length", "0")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		n := end - start + 1
+		w.Header().Set("ETag", `"edition-1"`)
+		w.Header().Set("Content-Length", strconv.FormatInt(n, 10))
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, fileSize))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(fixtureBytes(start, n))
+	}))
+	t.Cleanup(content.Close)
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/1/clouddrive/file/sort" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"status":200,"code":0,"data":{"list":[{"fid":"sample","pdir_fid":"0","file_name":"fixture.mp4","file":true,"size":%d,"updated_at":1700000000000}]}}`, fileSize)
+			return
+		}
+		apiCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"status":200,"code":0,"data":[{"fid":"sample","download_url":%q}]}`, content.URL+"/video")
+	}))
+	t.Cleanup(api.Close)
+	orig := currentEndpoints
+	currentEndpoints.Drive = api.URL
+	t.Cleanup(func() { currentEndpoints = orig })
+	old := config.GetCacheDir()
+	require.NoError(t, config.SetCacheDir(t.TempDir()))
+	t.Cleanup(func() { _ = config.SetCacheDir(old) })
+
+	cfg := configmap.Simple{"cookie": obscure.MustObscure("synthetic=loopback-only"), "user_agent": fileAgent}
+	f, err := newFs(context.Background(), "fixture", "", cfg)
+	require.NoError(t, err)
+	require.NoError(t, f.dirCache.FindRoot(context.Background(), false))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	ctx, ci := fs.AddConfig(ctx)
+	ci.BufferSize = 256 << 10
+	opt := vfscommon.Opt
+	opt.ReadOnly = true
+	opt.CacheMode = vfscommon.CacheModeFull
+	opt.ChunkSize = chunkSz
+	opt.ChunkSizeLimit = chunkSz
+	opt.ChunkStreams = 4
+	opt.ReadAhead = 0
+	opt.HandleCaching = 0
+	service := vfs.New(ctx, f, &opt)
+	defer service.Shutdown()
+
+	// 1. Read chunk 0 cleanly while chunk 1+ fails transiently.
+	failChunk2.Store(true)
+	fh, err := service.Open("fixture.mp4")
+	require.NoError(t, err)
+	buf0 := make([]byte, 64<<10)
+	n, err := fh.ReadAt(buf0, 0)
+	require.NoError(t, err)
+	require.Equal(t, len(buf0), n)
+	require.True(t, bytes.Equal(buf0, fixtureBytes(0, int64(len(buf0)))))
+
+	// 2. Reading chunk 1 fails with transient budget exhaustion.
+	buf1 := make([]byte, 64<<10)
+	_, err = fh.ReadAt(buf1, chunkSz)
+	require.Error(t, err)
+	require.NoError(t, fh.Close())
+
+	// 3. Re-reading chunk 0 MUST still hit the preserved VFS cache with 0 new network GETs!
+	getsBefore := gets.Load()
+	fh2, err := service.Open("fixture.mp4")
+	require.NoError(t, err)
+	buf0Again := make([]byte, 64<<10)
+	n, err = fh2.ReadAt(buf0Again, 0)
+	require.NoError(t, err)
+	require.Equal(t, len(buf0Again), n)
+	require.True(t, bytes.Equal(buf0Again, fixtureBytes(0, int64(len(buf0Again)))))
+	require.Equal(t, getsBefore, gets.Load(), "transient failure on chunk 1 must not discard verified chunk 0 cache")
+
+	// 4. When CDN recovers, multi-stream read across 1 MiB succeeds and reuses the single cached API link!
+	failChunk2.Store(false)
+	big := make([]byte, 4*chunkSz)
+	n, err = fh2.ReadAt(big, chunkSz)
+	require.NoError(t, err)
+	require.Equal(t, len(big), n)
+	require.True(t, bytes.Equal(big, fixtureBytes(chunkSz, int64(len(big)))))
+	require.NoError(t, fh2.Close())
+	require.Equal(t, int32(1), apiCalls.Load(), "multi-stream VFS reads must share one cached download link")
 }

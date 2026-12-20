@@ -10,6 +10,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -22,11 +24,176 @@ import (
 )
 
 const (
-	maxContentCalls = 3
+	maxContentCalls = 6
 	// One cached WebDAV read in 1.2.2 made up to 12 link requests in
 	// the loopback fixture. Keep one budget, including the first call.
 	maxCachedLinkCalls = 12
+
+	defaultLinkCacheTTL  = 2 * time.Minute
+	maxLinkCacheTTL      = 4 * time.Minute
+	linkExpiryMargin     = 60 * time.Second
+	maxCachedLinkEntries = 256
 )
+
+type cachedDownloadLink struct {
+	url       string
+	expiresAt time.Time
+}
+
+type downloadLinkKey struct {
+	id     string
+	cached bool
+}
+
+type downloadLinkFlight struct {
+	done    chan struct{}
+	url     string
+	err     error
+	waiters int
+	cancel  context.CancelFunc
+}
+
+// downloadLinkCache is zero-value safe and scoped to one Fs instance (one account/profile).
+// It coalesces concurrent download-link lookups (e.g. multi-stream VFS reads) and caches
+// signed URLs briefly in memory only, never on disk or across accounts.
+type downloadLinkCache struct {
+	mu       sync.Mutex
+	entries  map[string]cachedDownloadLink
+	inflight map[downloadLinkKey]*downloadLinkFlight
+	now      func() time.Time
+}
+
+func (c *downloadLinkCache) clock() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+func linkCacheTTL(rawURL string, now time.Time) time.Duration {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return 0
+	}
+	for k, vals := range u.Query() {
+		switch strings.ToLower(k) {
+		case "expires", "x-oss-expires", "exp":
+			if len(vals) == 0 {
+				continue
+			}
+			ts, parseErr := strconv.ParseInt(strings.TrimSpace(vals[0]), 10, 64)
+			if parseErr != nil || ts <= 0 {
+				continue
+			}
+			rem := time.Unix(ts, 0).Sub(now) - linkExpiryMargin
+			if rem <= 0 {
+				return 0
+			}
+			if rem > maxLinkCacheTTL {
+				return maxLinkCacheTTL
+			}
+			return rem
+		}
+	}
+	return defaultLinkCacheTTL
+}
+
+func (f *Fs) cachedDownloadURLForRead(ctx context.Context, id string, cached bool) (string, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return "", false, err
+	}
+	c := &f.linkCache
+	now := c.clock()
+	key := downloadLinkKey{id: id, cached: cached}
+
+	c.mu.Lock()
+	if entry, ok := c.entries[id]; ok {
+		if now.Before(entry.expiresAt) {
+			c.mu.Unlock()
+			return entry.url, true, nil
+		}
+		delete(c.entries, id)
+	}
+	if flight, ok := c.inflight[key]; ok {
+		flight.waiters++
+		c.mu.Unlock()
+		return c.waitFlight(ctx, flight)
+	}
+	if c.inflight == nil {
+		c.inflight = make(map[downloadLinkKey]*downloadLinkFlight)
+	}
+	callCtx, callCancel := context.WithCancel(context.WithoutCancel(ctx))
+	flight := &downloadLinkFlight{
+		done:    make(chan struct{}),
+		waiters: 1,
+		cancel:  callCancel,
+	}
+	c.inflight[key] = flight
+	c.mu.Unlock()
+
+	go func() {
+		u, err := f.downloadURLForRead(callCtx, id, cached)
+		finishNow := c.clock()
+		c.mu.Lock()
+		delete(c.inflight, key)
+		if err == nil && u != "" {
+			if ttl := linkCacheTTL(u, finishNow); ttl > 0 {
+				if c.entries == nil {
+					c.entries = make(map[string]cachedDownloadLink)
+				}
+				if len(c.entries) >= maxCachedLinkEntries {
+					var oldestKey string
+					var oldestTime time.Time
+					for k, e := range c.entries {
+						if !finishNow.Before(e.expiresAt) {
+							delete(c.entries, k)
+						} else if oldestKey == "" || e.expiresAt.Before(oldestTime) {
+							oldestKey = k
+							oldestTime = e.expiresAt
+						}
+					}
+					if len(c.entries) >= maxCachedLinkEntries && oldestKey != "" {
+						delete(c.entries, oldestKey)
+					}
+				}
+				c.entries[id] = cachedDownloadLink{url: u, expiresAt: finishNow.Add(ttl)}
+			}
+		}
+		flight.url = u
+		flight.err = err
+		close(flight.done)
+		c.mu.Unlock()
+		callCancel()
+	}()
+
+	return c.waitFlight(ctx, flight)
+}
+
+func (c *downloadLinkCache) waitFlight(ctx context.Context, flight *downloadLinkFlight) (string, bool, error) {
+	select {
+	case <-flight.done:
+		return flight.url, false, flight.err
+	case <-ctx.Done():
+		c.mu.Lock()
+		flight.waiters--
+		shouldCancel := flight.waiters <= 0
+		cancel := flight.cancel
+		c.mu.Unlock()
+		if shouldCancel && cancel != nil {
+			cancel()
+		}
+		return "", false, ctx.Err()
+	}
+}
+
+func (f *Fs) invalidateDownloadURL(id, rawURL string) {
+	c := &f.linkCache
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if entry, ok := c.entries[id]; ok && (rawURL == "" || entry.url == rawURL) {
+		delete(c.entries, id)
+	}
+}
 
 // QuarkFSGuard scopes a version pin to a cache item or one uncached handle.
 // Never pin a directory's shared Object forever: a fresh open can see new data.
@@ -156,8 +323,54 @@ func strongTag(h http.Header) string {
 	return tag
 }
 
+func sameResumeScheme(initialURL, nextURL string) bool {
+	a, errA := url.Parse(initialURL)
+	b, errB := url.Parse(nextURL)
+	if errA != nil || errB != nil || a.Host == "" || b.Host == "" {
+		return false
+	}
+	sa := strings.ToLower(a.Scheme)
+	sb := strings.ToLower(b.Scheme)
+	if (sa != "http" && sa != "https") || (sb != "http" && sb != "https") {
+		return false
+	}
+	if sa == "https" && sb != "https" {
+		return false
+	}
+	return true
+}
+
 func incomplete(why string) error {
 	return fserrors.NoLowLevelRetryError(fmt.Errorf("QuarkFS incomplete read: %s", why))
+}
+
+// transientReadError marks pure transport failures (where no version mismatch,
+// range corruption, or policy refusal occurred) so the VFS cache does not
+// discard previously verified byte ranges of the file.
+type transientReadError struct {
+	err error
+}
+
+func (e transientReadError) Error() string        { return e.err.Error() }
+func (e transientReadError) Unwrap() error        { return e.err }
+func (e transientReadError) QuarkFSTransient() bool { return true }
+
+func transientIncomplete(why string) error {
+	return fserrors.NoLowLevelRetryError(transientReadError{
+		err: fmt.Errorf("QuarkFS incomplete read: %s", why),
+	})
+}
+
+func retryBackoff(attempt int) time.Duration {
+	if attempt <= 0 {
+		return 0
+	}
+	shift := min(attempt-1, 4)
+	delay := time.Duration(1<<shift) * 100 * time.Millisecond
+	if delay > 1200*time.Millisecond {
+		return 1200 * time.Millisecond
+	}
+	return delay
 }
 
 type verifiedReader struct {
@@ -166,8 +379,9 @@ type verifiedReader struct {
 	ctx                      context.Context
 	cancel                   context.CancelFunc
 	srv                      *rest.Client
-	pacer                    *fs.Pacer
 	url                      string
+	fromCache                bool
+	refreshedLink            bool
 	options                  []fs.OpenOption
 	ranged                   bool
 	first, next, last, total int64
@@ -181,7 +395,7 @@ func (o *Object) openVerified(ctx context.Context, options ...fs.OpenOption) (io
 	// Normalize a copy, preserving caller-owned options across independent seeks.
 	opts := append([]fs.OpenOption(nil), options...)
 	fs.FixRangeOption(opts, o.size)
-	r := &verifiedReader{object: o, srv: rest.NewClient(o.fs.client), pacer: o.fs.pacer, last: o.size - 1, total: o.size}
+	r := &verifiedReader{object: o, srv: rest.NewClient(o.fs.client), last: o.size - 1, total: o.size}
 	for _, option := range opts {
 		if span, ok := option.(*fs.RangeOption); ok {
 			if r.ranged {
@@ -204,11 +418,12 @@ func (o *Object) openVerified(ctx context.Context, options ...fs.OpenOption) (io
 	if err := ctx.Err(); err != nil {
 		return nil, fserrors.NoLowLevelRetryError(err)
 	}
-	url, err := o.fs.downloadURLForRead(ctx, o.id, o.cachedRead)
+	rawURL, fromCache, err := o.fs.cachedDownloadURLForRead(ctx, o.id, o.cachedRead)
 	if err != nil {
 		return nil, fserrors.NoLowLevelRetryError(err)
 	}
-	r.url = url
+	r.url = rawURL
+	r.fromCache = fromCache
 	r.next = r.first
 	r.ctx, r.cancel = context.WithCancel(ctx)
 	if err = r.connect(); err != nil {
@@ -226,7 +441,7 @@ func (r *verifiedReader) connect() error {
 			select {
 			case <-r.ctx.Done():
 				return fserrors.NoLowLevelRetryError(r.ctx.Err())
-			case <-time.After(time.Duration(r.calls) * 100 * time.Millisecond):
+			case <-time.After(retryBackoff(r.calls)):
 			}
 		}
 		if err := r.ctx.Err(); err != nil {
@@ -244,12 +459,8 @@ func (r *verifiedReader) connect() error {
 		}
 		opts := rest.Opts{Method: http.MethodGet, RootURL: r.url, Options: r.options, ExtraHeaders: headers, IgnoreStatus: true}
 		r.calls++
-		var resp *http.Response
-		err := r.pacer.CallNoRetry(func() (bool, error) {
-			var callErr error
-			resp, callErr = r.srv.Call(r.ctx, &opts)
-			return false, callErr
-		})
+		// Do not serialize concurrent multi-stream CDN content GETs behind the Drive API pacer.
+		resp, err := r.srv.Call(r.ctx, &opts)
 		if err != nil {
 			if r.ctx.Err() != nil {
 				return fserrors.NoLowLevelRetryError(r.ctx.Err())
@@ -258,11 +469,27 @@ func (r *verifiedReader) connect() error {
 				continue
 			}
 			// Never echo a signed download URL or the service's response body.
-			return incomplete("content request failed")
+			return transientIncomplete("content request failed")
 		}
 		if emptyGateway(resp) {
 			_ = resp.Body.Close()
 			continue
+		}
+		if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusGone {
+			r.object.fs.invalidateDownloadURL(r.object.id, r.url)
+			if r.fromCache && !r.refreshedLink {
+				_ = resp.Body.Close()
+				freshURL, _, linkErr := r.object.fs.cachedDownloadURLForRead(r.ctx, r.object.id, r.object.cachedRead)
+				if linkErr != nil {
+					return fserrors.NoLowLevelRetryError(linkErr)
+				}
+				r.url = freshURL
+				r.fromCache = false
+				r.refreshedLink = true
+				continue
+			}
+		} else if resp.StatusCode == http.StatusUnauthorized {
+			r.object.fs.invalidateDownloadURL(r.object.id, r.url)
 		}
 		if err = r.accept(resp); err != nil {
 			_ = resp.Body.Close()
@@ -271,7 +498,7 @@ func (r *verifiedReader) connect() error {
 		r.body = resp.Body
 		return nil
 	}
-	return incomplete("content retry budget exhausted")
+	return transientIncomplete("content retry budget exhausted")
 }
 
 func (r *verifiedReader) accept(resp *http.Response) error {
@@ -298,7 +525,7 @@ func (r *verifiedReader) accept(resp *http.Response) error {
 	}
 	target := resp.Request.URL.String()
 	tag := strongTag(resp.Header)
-	if r.next != r.first && (target != r.target || tag == "" || tag != r.tag) {
+	if r.next != r.first && (!sameResumeScheme(r.target, target) || tag == "" || tag != r.tag) {
 		return incomplete("entity changed")
 	}
 	if check := r.object.checkVersion; check != nil {
@@ -348,11 +575,11 @@ func (r *verifiedReader) Read(p []byte) (int, error) {
 		case r.ctx.Err() != nil:
 			r.terminal = fserrors.NoLowLevelRetryError(r.ctx.Err())
 		case !interrupted(err):
-			r.terminal = incomplete("content stream failed")
+			r.terminal = transientIncomplete("content stream failed")
 		case r.next != r.first && r.tag == "":
 			r.terminal = incomplete("no strong validator")
 		case r.calls >= maxContentCalls:
-			r.terminal = incomplete("content retry budget exhausted")
+			r.terminal = transientIncomplete("content retry budget exhausted")
 		}
 		if n > 0 || r.terminal != nil {
 			return n, r.terminal

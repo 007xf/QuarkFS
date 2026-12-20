@@ -4,25 +4,22 @@ English | [简体中文](README.zh-CN.md)
 
 Browse Quark Drive in Finder or play files through a local WebDAV connection. QuarkFS is an unofficial, **read-only** menu-bar app for **Apple Silicon Macs running macOS 14 or later**. It does not upload, rename, or delete cloud files.
 
-[Download 2.0.1 for Apple Silicon](https://github.com/007xf/QuarkFS/releases/tag/v2.0.1) · [Installation](#quick-start) · [Infuse](#infuse-setup) · [Flayer](#flayer) · [Troubleshooting](#troubleshooting)
+[Download 2.0.2 for Apple Silicon](https://github.com/007xf/QuarkFS/releases/tag/v2.0.2) · [Installation](#quick-start) · [Infuse](#infuse-setup) · [Flayer](#flayer) · [Troubleshooting](#troubleshooting)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/window-dark.png">
-  <img alt="QuarkFS 2.0.1 showing the Finder disk mounted at /Users/you/Quark and the local WebDAV service ready on 127.0.0.1:8686" src="docs/images/window-light.png" width="826">
+  <img alt="QuarkFS 2.0.2 showing the Finder disk mounted at /Users/you/Quark and the local WebDAV service ready on 127.0.0.1:8686" src="docs/images/window-light.png" width="826">
 </picture>
 
 _Connection overview, rendered from the native window with sample data. The interface is in Simplified Chinese; the labels below match the app._
 
-## What's new in 2.0.1 (build 2)
+## What's new in 2.0.2 (build 1)
 
-> If you encounter a bug, please revert to [version 1.2.1](https://github.com/007xf/QuarkFS/releases/tag/v1.2.1).
+> If you encounter a bug, please revert to [2.0.1](https://github.com/007xf/QuarkFS/releases/tag/v2.0.1) or [version 1.2.1](https://github.com/007xf/QuarkFS/releases/tag/v1.2.1).
 
-- **Cached reads retry automatically.** WebDAV and Finder mounts with a disk cache can repeat a link request after size code 23018. They keep the same account and client profile for up to 12 attempts in total and stop as soon as a link is available.
-
-- **Large file compatibility.** Finder and WebDAV use the same Quark desktop user agent as 1.2.2 to request download links and read files. QR login, account settings and byte-range verification are unchanged.
-- **Clearer read errors.** QuarkFS distinguishes file size limits (23018), access denied (403), rate limiting (429) and expired logins. An expired session, a plain 403, a rate limit or a request to wait stops the retry sequence. Temporary interruptions can still resume when the file version and remaining range match.
-
-If you have 2.0.1 build 1, download build 2 from the release page. A build change alone does not trigger an update notification.
+- **Multi-stream chunked reads and WebDAV read-ahead.** Local WebDAV enables parallel chunk streams (`--vfs-read-chunk-streams`: 2 in zero-residual, 4 in balanced/performance) and disk read-ahead (`32M` / `128M` / `256M`), tightens `--vfs-read-chunk-size-limit` to `64M`, raises balanced/performance memory buffers to `32M`, and extends `--dir-cache-time` to `30m`. Balanced and performance Finder mounts also enable 4 parallel chunk streams with `16M`/`64M` chunks.
+- **In-memory signed link cache and request coalescing.** Concurrent chunk opens for the same file share one `/1/clouddrive/file/download` request and reuse the signed URL briefly in memory (bounded by URL expiry minus 60 s, capped at 4 minutes, never written to disk). If a cached link receives HTTP 403/410 from the content server, it invalidates and refreshes once; fresh refusals still stop immediately.
+- **Resilient transient CDN resume without wiping verified cache.** Content recovery allows up to 6 attempts with bounded exponential backoff, accepts CDN 302 edge-host hops when the scheme does not downgrade and the strong RFC 9110 `ETag` (`If-Match`) and exact `Content-Range` match, and keeps previously verified VFS cache ranges intact across pure transport drops. Version changes, missing validators, range mismatches, and explicit refusals still fail closed and invalidate the cache. See [ADR 0005](docs/decisions/0005-link-cache-and-multistream-readahead.md).
 
 Use only files you are authorised to read. QuarkFS reports provider limits, including size restrictions. A healthy local connection does not mean the provider will allow every file. See [large files](#large-files).
 
@@ -32,7 +29,7 @@ Use only files you are authorised to read. QuarkFS reports provider limits, incl
 
 ### Use the release package
 
-1. From [v2.0.1](https://github.com/007xf/QuarkFS/releases/tag/v2.0.1), download `QuarkFS-2.0.1-macOS-arm64.zip` and its `.sha256` file into the same folder. Run `shasum -a 256 -c QuarkFS-2.0.1-macOS-arm64.zip.sha256` there before installing. Stop if the checksum does not match.
+1. From [v2.0.2](https://github.com/007xf/QuarkFS/releases/tag/v2.0.2), download `QuarkFS-2.0.2-macOS-arm64.zip` and its `.sha256` file into the same folder. Run `shasum -a 256 -c QuarkFS-2.0.2-macOS-arm64.zip.sha256` there before installing. Stop if the checksum does not match.
 2. Upgrading? Stop playback, unmount in QuarkFS, then **quit** the app. Unzip and move `QuarkFS.app` into Applications, replacing the old copy. Keep backups zipped so Spotlight finds only one app.
 3. The app is **ad-hoc signed, not Developer ID signed or notarized**. If you trust and have verified the release but Gatekeeper blocks it, try opening once. On macOS 15 or later, use System Settings → Privacy & Security → **Open Anyway** if offered. On macOS 14, Control-click the app in Finder and choose Open.
 4. Open `连接概览` → `扫码登录` and confirm in the Quark app on your phone. For other login options, see `组件与账号`. Login information is stored in the macOS Keychain. Do not share your login Cookie or copied connection details.

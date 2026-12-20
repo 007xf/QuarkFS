@@ -17,9 +17,9 @@ public enum CacheProfile: String, Codable, CaseIterable, Identifiable, Sendable 
 
     public var summary: String {
         switch self {
-        case .zeroResidual: "磁盘挂载不会把视频数据写入磁盘，每个打开文件最多使用 256 MiB 内存预读。WebDAV 使用约 2 GiB 的临时磁盘缓存，文件关闭约一分钟后清理，服务停止时清空。"
-        case .balanced: "磁盘挂载与 WebDAV 各使用约 5 GiB 磁盘缓存，每个打开文件使用 16 MiB 内存缓冲。挂载额外预读 256 MiB 到磁盘，WebDAV 不额外预读到磁盘。"
-        case .performance: "磁盘挂载与 WebDAV 各使用约 20 GiB 磁盘缓存，每个打开文件使用 16 MiB 内存缓冲。挂载额外预读 512 MiB 到磁盘，WebDAV 不额外预读到磁盘。"
+        case .zeroResidual: "磁盘挂载不会把视频数据写入磁盘，每个打开文件最多使用 256 MiB 内存预读。WebDAV 使用约 2 GiB 的临时磁盘缓存、2 路并发分段拉取与 32 MiB 预读，文件关闭约一分钟后清理，服务停止时清空。"
+        case .balanced: "磁盘挂载与 WebDAV 各使用约 5 GiB 磁盘缓存并启用 4 路并发分段拉取。挂载额外预读 256 MiB 到磁盘，WebDAV 使用 32 MiB 内存缓冲并预读 128 MiB 到磁盘。"
+        case .performance: "磁盘挂载与 WebDAV 各使用约 20 GiB 磁盘缓存并启用 4 路并发分段拉取。挂载额外预读 512 MiB 到磁盘，WebDAV 使用 32 MiB 内存缓冲并预读 256 MiB 到磁盘，适合 4K 高码率流畅播放。"
         }
     }
 
@@ -27,6 +27,35 @@ public enum CacheProfile: String, Codable, CaseIterable, Identifiable, Sendable 
         switch self {
         case .zeroResidual: "256M"
         case .balanced, .performance: "16M"
+        }
+    }
+
+    var webDAVBufferSize: String {
+        switch self {
+        case .zeroResidual: "16M"
+        case .balanced, .performance: "32M"
+        }
+    }
+
+    var webDAVReadAhead: String {
+        switch self {
+        case .zeroResidual: "32M"
+        case .balanced: "128M"
+        case .performance: "256M"
+        }
+    }
+
+    var webDAVChunkStreams: String {
+        switch self {
+        case .zeroResidual: "2"
+        case .balanced, .performance: "4"
+        }
+    }
+
+    var mountChunkStreams: String? {
+        switch self {
+        case .zeroResidual: nil
+        case .balanced, .performance: "4"
         }
     }
 

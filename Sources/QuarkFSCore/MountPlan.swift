@@ -44,13 +44,16 @@ public enum MountPlanBuilder {
             "--cache-dir", paths.mountCacheDirectory.path,
             "--vfs-cache-mode", settings.profile.vfsCacheMode,
             "--buffer-size", settings.profile.bufferSize,
-            "--dir-cache-time", "10m",
+            "--dir-cache-time", "30m",
             "--poll-interval", "0",
-            "--vfs-read-chunk-size", "64M",
-            "--vfs-read-chunk-size-limit", "512M",
+            "--vfs-read-chunk-size", "16M",
+            "--vfs-read-chunk-size-limit", "64M",
             "--log-file", paths.logFile.path
         ] + EngineLogOptions.arguments
 
+        if let streams = settings.profile.mountChunkStreams {
+            arguments += ["--vfs-read-chunk-streams", streams]
+        }
         // In full mode the memory buffer also sets the downloader reuse window.
         // Read ahead on disk to keep that window small for seeks.
         if let readAhead = settings.profile.mountReadAhead {
@@ -73,11 +76,12 @@ public enum InfusePlanBuilder {
             "--read-only",
             "--cache-dir", paths.infuseCacheDirectory.path,
             "--vfs-cache-mode", "full",
-            "--buffer-size", "16M",
-            "--vfs-read-ahead", "0",
+            "--buffer-size", settings.profile.webDAVBufferSize,
+            "--vfs-read-ahead", settings.profile.webDAVReadAhead,
             "--vfs-read-chunk-size", "16M",
-            "--vfs-read-chunk-size-limit", "256M",
-            "--dir-cache-time", "10m",
+            "--vfs-read-chunk-size-limit", "64M",
+            "--vfs-read-chunk-streams", settings.profile.webDAVChunkStreams,
+            "--dir-cache-time", "30m",
             "--log-file", paths.webDAVLogFile.path
         ] + EngineLogOptions.arguments
 

@@ -4,25 +4,22 @@
 
 在 Finder 里浏览夸克网盘，或让同一台 Mac 上的播放器通过 WebDAV 读取文件。QuarkFS 是非官方的**只读**菜单栏工具，支持 **macOS 14 及以上的 Apple Silicon Mac**。它不会向网盘上传、重命名或删除文件。
 
-[下载 2.0.1](https://github.com/007xf/QuarkFS/releases/tag/v2.0.1) · [安装与登录](#最快开始) · [Infuse](#infuse-配置) · [Flayer](#flayer) · [常见问题](#常见问题)
+[下载 2.0.2](https://github.com/007xf/QuarkFS/releases/tag/v2.0.2) · [安装与登录](#最快开始) · [Infuse](#infuse-配置) · [Flayer](#flayer) · [常见问题](#常见问题)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/window-dark.png">
-  <img alt="QuarkFS 2.0.1 连接概览：Finder 已挂载至 /Users/you/Quark，本机 WebDAV 已在 127.0.0.1:8686 就绪" src="docs/images/window-light.png" width="826">
+  <img alt="QuarkFS 2.0.2 连接概览：Finder 已挂载至 /Users/you/Quark，本机 WebDAV 已在 127.0.0.1:8686 就绪" src="docs/images/window-light.png" width="826">
 </picture>
 
 _连接概览。用示例数据在原生窗口中离屏渲染，未使用真实网盘账号。_
 
-## 2.0.1（构建 2）的新内容
+## 2.0.2（构建 1）的新内容
 
-> 如果有 bug，请退回 [1.2.1 版本](https://github.com/007xf/QuarkFS/releases/tag/v1.2.1)。
+> 如果有 bug，请退回 [2.0.1](https://github.com/007xf/QuarkFS/releases/tag/v2.0.1) 或 [1.2.1 版本](https://github.com/007xf/QuarkFS/releases/tag/v1.2.1)。
 
-- **恢复旧版的自动重试。** WebDAV 和使用磁盘缓存的 Finder 挂载在获取下载链接时遇到大小限制（23018），会沿用同一账号和客户端标识，包含首次在内最多请求 12 次。拿到链接就开始读取。
-
-- **恢复大文件兼容设置。** Finder 和 WebDAV 沿用 1.2.2 的夸克桌面版标识获取下载链接、读取文件。扫码登录、账号设置和分段校验保持不变。
-- **区分读取失败的原因。** 文件大小限制（23018）、访问被拒绝（403）、请求过于频繁（429）和登录失效各有提示。登录失效、普通 403、限流或服务器要求等待时不会继续重试。临时断流后，已读部分的文件版本和剩余范围能核实时仍可续读。
-
-2.0.1 构建 1 不会收到同版本更新提示，需从发行页手动下载构建 2。
+- **多流并发分段拉取与 WebDAV 预读。** 本机 WebDAV 启用 `--vfs-read-chunk-streams`（零残留 2 路、平衡与高性能 4 路）及磁盘预读（`32M` / `128M` / `256M`），将分块上限收口到 `64M`、平衡/高性能内存缓冲提升到 `32M`、目录缓存延长到 `30m`；平衡/高性能 Finder 挂载同步启用 4 路并发与 `16M`/`64M` 分块，大幅改善高码率 4K 播放与跳播响应。
+- **内存直链缓存与并发合并。** 并发打开同一文件的多个分段共享单次 `/1/clouddrive/file/download` 请求，并在内存中短期缓存签名直链（受链接过期前 60 秒与 4 分钟上限约束，绝不落盘）；若已缓存直链收到内容端 403/410 会自动失效并刷新一次，新直链的明确拒绝仍立即停止。
+- **更稳健的 CDN 断流恢复，不再误清空整片缓存。** 单分段传输重试上限提高到 6 次（指数退避），在协议不降级且强 ETag（`If-Match`）与精确 `Content-Range` 一致时兼容 CDN 302 切换边缘节点；纯网络瞬时断流不再清空该文件已校验落盘的 VFS 缓存，版本变化或服务拒绝仍严格失效重读。详见 [ADR 0005](docs/decisions/0005-link-cache-and-multistream-readahead.md)。
 
 请只读取你有权访问的文件。本机连接就绪不代表网盘允许读取所有文件。遇到服务端限制时，QuarkFS 会显示原因，详见[大文件读取与限制](#大文件读取与限制)。
 
@@ -32,7 +29,7 @@ _连接概览。用示例数据在原生窗口中离屏渲染，未使用真实�
 
 ### 直接使用发布包
 
-1. 从 [v2.0.1 发行页](https://github.com/007xf/QuarkFS/releases/tag/v2.0.1) 下载 `QuarkFS-2.0.1-macOS-arm64.zip` 和同名 `.sha256` 文件，在同一目录执行 `shasum -a 256 -c QuarkFS-2.0.1-macOS-arm64.zip.sha256`。校验不一致时不要安装。
+1. 从 [v2.0.2 发行页](https://github.com/007xf/QuarkFS/releases/tag/v2.0.2) 下载 `QuarkFS-2.0.2-macOS-arm64.zip` 和同名 `.sha256` 文件，在同一目录执行 `shasum -a 256 -c QuarkFS-2.0.2-macOS-arm64.zip.sha256`。校验不一致时不要安装。
 2. 如果是升级，先停止播放、在 QuarkFS 中卸载磁盘并**退出应用**。解压后将 `QuarkFS.app` 拖进“应用程序”，替换同名旧版。旧版只保留 ZIP，避免 Spotlight 出现多个入口。
 3. 本包为 **ad-hoc 签名，未使用 Apple Developer ID 签名或公证**。仅在确认来源可信、校验通过后操作：若首次打开被系统阻止，macOS 15 及以后可到“系统设置 → 隐私与安全性”查看是否有“仍要打开”；macOS 14 可在 Finder 中按住 Control 点按应用，选择“打开”。
 4. 在“连接概览”点“扫码登录”，用夸克 App 扫码并确认。其他登录方式在“组件与账号”。登录凭据保存在 macOS 钥匙串中，请勿分享 Cookie 或复制出的连接信息。

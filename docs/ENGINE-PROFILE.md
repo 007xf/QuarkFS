@@ -1,11 +1,13 @@
 # QuarkFS engine build profile
 
-QR login and the provider's built-in default use `QuarkFS`. In 2.0.1,
+QR login and the provider's built-in default use `QuarkFS`. Since 2.0.1,
 `RuntimeConfiguration` sets the private Quark remote's `user_agent` to the Quark
 desktop value from 1.2.2. It applies to both Finder and WebDAV. The Drive API
 retains its upstream Origin and Referer headers. The content client uses the
-same configured user agent without adding those API headers. Build 2 of 2.0.1 restores the
+same configured user agent without adding those API headers. Build 2 of 2.0.1 restored the
 cached link behavior described in [ADR 0004](decisions/0004-cached-link-requests.md).
+Version 2.0.2 adds in-memory download-link caching/coalescing, resilient transient CDN recovery,
+and multi-stream VFS read-ahead as described in [ADR 0005](decisions/0005-link-cache-and-multistream-readahead.md).
 The client profile stays fixed as described in [ADR 0003](decisions/0003-drive-request-compatibility.md).
 
 ## Reproduce and verify
@@ -28,8 +30,8 @@ These hashes establish reproducibility of the provider source preparation, not a
 ## Media read verification
 
 The second source preparation step, Scripts/engine-integrity.py, verifies the profile
-above plus the pinned VFS source files, applies the reviewed edits and checks seven
-output hashes (including all three Engine/*.go files). It stops on any mismatch. To
+above plus the pinned VFS and parallel chunkedreader source files, applies the reviewed edits
+and checks eight output hashes (including all three Engine/*.go files). It stops on any mismatch. To
 build using the same archive offline, set QUARKFS_ENGINE_ARCHIVE to its local path
 and GOPROXY=off when the pinned modules are already cached. Script 01 runs the
 selected Go tests inside the disposable source tree; they use loopback only.
@@ -49,13 +51,16 @@ An authentication challenge, a rate limit or a server backoff ends the
 sequence. Uncached reads use one lookup for this response. Once a link is
 available the following content rules apply.
 
-One provider content Open may make one initial GET plus two additional calls for
-interrupted transfers or an empty 502/503/504 without a retry directive or challenge.
-Further bytes after a short read require a strong ETag, If-Match, the same effective
-URL and exact Content-Range. A missing validator does not prevent an uninterrupted
-ordinary read. Explicit refusal, rate limiting, changed content or an unverified
-response stop the read. The API request for the initial download URL, HTTP transport
-redirects and independent seeks are distinct from this per-segment budget. This
-also checks version continuity across natural chunks. A terminal failure invalidates
-only that clean read-only file's cached ranges. This does not guarantee freshness of a
-fully cached file with unchanged metadata, or govern other backends and player retries. See [ADR 0002](decisions/0002-bound-provider-media-reads.md).
+One provider content Open may make one initial GET plus up to five additional calls for
+interrupted transfers or an empty 502/503/504 without a retry directive or challenge,
+using bounded exponential backoff without serializing content GETs behind the Drive API pacer.
+Successful download URLs are cached briefly in memory per `Fs` instance (capped at 4 minutes
+and bounded by signed expiry minus 60 s) with singleflight coalescing across concurrent chunk
+streams; a cached URL returning HTTP 403/410 invalidates and refreshes once, whereas a fresh
+link refusal stops immediately. Further bytes after a short read require a strong ETag,
+If-Match, non-downgrading scheme, and exact Content-Range. A missing validator does not
+prevent an uninterrupted ordinary read. Explicit refusal, rate limiting, changed content or an
+unverified response stop the read and invalidate that clean read-only file's cached ranges;
+pure transport budget exhaustion fails the current range without discarding already-verified
+cached ranges. See [ADR 0002](decisions/0002-bound-provider-media-reads.md) and
+[ADR 0005](decisions/0005-link-cache-and-multistream-readahead.md).
