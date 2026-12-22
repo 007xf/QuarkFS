@@ -210,14 +210,16 @@ Every message on the stream socket is one length-prefixed frame:
 | Max response frame size | `2_097_152` bytes (2 MiB) |
 | Max upstream provider HTTP body (inside QuarkFS) | `4_194_304` bytes (4 MiB) per HTTP response |
 | Max concurrent open connections | `4` (5th answered `busy` before close) |
-| Max concurrent read-only ops (`status`, `list_folders`, `inspect_share`) | `2` (3rd answered `busy` immediately, never queued; a running write does **not** occupy a read slot) |
+| Max concurrent read-only ops (`status`, `list_folders`, `inspect_share`) | `2` (3rd answered `busy` immediately, never queued; a running write does **not** occupy a read slot; `refresh_cache` occupies neither a read slot nor the write slot) |
 | Max concurrent write ops (`create_folder`, `save_share`) | `1` (2nd answered `busy` immediately, never queued; deduplicated replays bypass this slot) |
-| Read-side rate limit *(Engineering default)* | `30` provider-backed requests per `60 s` across the channel (`rate_limited`); every request that makes at least one provider call counts once, including write requests (for their pre-dispatch reads). `status` serves from an in-memory cache up to `5 s` old (invalidated on sign-out, credential change, or completed write); a cached `status` response does not count. |
+| Read-side rate limit *(Engineering default)* | `30` provider-backed requests per `60 s` across the channel (`rate_limited`); every request that makes at least one provider call counts once, including write requests (for their pre-dispatch reads). This limit counts QuarkFS requests, not wire attempts (measured on macOS 27.3 over cleartext HTTP/1.1 on loopback: when a connection closes without an answer, `URLSession` sent a `GET` up to three times for one task, and a `POST` only once in every case tried). `status` serves from an in-memory cache up to `5 s` old (invalidated on sign-out, credential change, or completed write); a cached `status` response does not count. |
 | Write rate limit: `save_share` | `6` dispatches per `60 s` (owner decision) |
 | Write rate limit: `create_folder` *(Engineering default)* | `12` dispatches per `60 s` |
+| Local refresh rate limit: `refresh_cache` *(Engineering default)* | `10` per `60 s` (`rate_limited` with `retryAfterSeconds`), separate from the read-side cap and write caps; occupies neither a read slot nor the write slot because it completes locally. The `SIGHUP` QuarkFS sends by itself after `save_share` or `create_folder` is never limited and does not count. |
 | Frame-in-progress read timeout | `5 s` from first byte of frame |
 | Idle connection timeout (no frame started / no request active) | `60 s` |
 | Response frame write timeout | `10 s` total |
+| Server op timeout: `refresh_cache` *(Engineering default)* | `5 s` |
 | Server op timeout: `status` | `15 s` |
 | Server op timeout: `list_folders` | `20 s` |
 | Server op timeout: `inspect_share` | `30 s` |
@@ -229,7 +231,7 @@ Every message on the stream socket is one length-prefixed frame:
 
 | Operation and phase that expired | Wire response |
 | --- | --- |
-| Read ops (`status`, `list_folders`, `inspect_share`) | `unknown_cause` (`reason: "timeout"`) |
+| Read ops (`status`, `list_folders`, `inspect_share`) and `refresh_cache` | `unknown_cause` (`reason: "timeout"`) |
 | `create_folder` — Phase 1 (pre-dispatch, `10 s`) | `unknown_cause` (`reason: "timeout"`) |
 | `create_folder` — Phase 2 (POST or visibility poll, `10 s`) | If POST did not return a valid `folderId`: `outcome_unknown` (`reason: "task_timeout"`). If POST returned a valid `folderId` and the visibility poll expired: `ok: true`, `created: true`, `dirCacheRefreshed: false`. |
 | `save_share` — Phase 1 (pre-dispatch, `30 s`) | `unknown_cause` (`reason: "timeout"`) |
@@ -254,7 +256,7 @@ Every message on the stream socket is one length-prefixed frame:
 - **Before dispatch** (including any failure inside step 11): nothing was sent. QuarkFS returns the pre-dispatch error kind (a step-11 persistence failure returns `unknown_cause`), leaves no journal entry or record line claiming dispatch (cleaning up per step 11), leaves `idempotencyKey` reusable, and consumes no write rate-limit slot.
 - **After dispatch (until confirmed completion):** every result other than confirmed success is `outcome_unknown` — including connection failure, TLS failure, refused redirect, timeout, `401`/`31001`, `429`, `5xx`, or exhausted/refused task polling, even when no byte may have left the machine. The write POST is never retried; read-only task polls follow the bounded rule in Section 4.5, and a post-dispatch `401` does not mark the user signed out. Once a `save_share` poll returns `data.status == 2` with a valid envelope (or `create_folder` returns a valid `folderId`), the write is confirmed and this `outcome_unknown` rule no longer applies: any subsequent listing failure returns `ok: true` per Section 4.5 (or Section 4.4).
 
-QuarkFS evaluates every request strictly in this order:
+QuarkFS evaluates every request strictly in this order (`refresh_cache` runs steps 1–5, then checks its own `10` per `60 s` rate limit, then sends `SIGHUP` if the WebDAV engine child is ready; steps 6–12 do not apply to it):
 
 1. Frame length & UTF-8 JSON parse (`invalid_request`).
 2. `protocolVersion` check (`version_not_supported`).
@@ -280,8 +282,8 @@ QuarkFS evaluates every request strictly in this order:
 | `protocolVersion` | Integer | Yes | Negotiated major version (`1`). |
 | `requestId` | String | Yes | Caller-generated opaque ID (`1...128` chars, `[A-Za-z0-9_-]`, e.g. UUID). Echoed in response. |
 | `token` | String | Yes | Per-launch token from `Runtime/SaveShare-credential.json`. |
-| `op` | String | Yes | One of `"status"`, `"list_folders"`, `"inspect_share"`, `"create_folder"`, `"save_share"`. |
-| `params` | Object | No (required for ops with inputs) | Omit or pass `{}` for `"status"`. |
+| `op` | String | Yes | One of `"status"`, `"list_folders"`, `"inspect_share"`, `"create_folder"`, `"save_share"`, `"refresh_cache"`. |
+| `params` | Object | No (required for ops with inputs) | Omit or pass `{}` for `"status"` and `"refresh_cache"`. |
 
 **Success response envelope:** `{ "protocolVersion": 1, "requestId": "<echo>", "ok": true, "result": { ... } }`.  
 **Error response envelope:** `{ "protocolVersion": 1, "requestId": "<echo or empty>", "ok": false, "error": { "kind": "<wire kind>", ... } }` (see Section 5; error objects contain **no** `retryable` flag).
@@ -300,7 +302,7 @@ All byte sizes are non-negative `Int64` integers in **bytes**. Every name and pa
 ### 4.0 Common identifier rules and recommended caller sequence
 
 - **Account ID (`accountId`, `expectedAccountId`):** exact format `acct_` followed by 32 lowercase hex characters (`^acct_[0-9a-f]{32}$`, 37 ASCII chars) — first 32 hex chars of HMAC-SHA256 over provider `user_id` under the `account-id` subkey of `SaveShare-Salt.json`.
-- **Account and cookie snapshot invariant:** In every operation, `result.accountId` is the account snapshotted at Section 3.2 step 8. A sign-out, credential replacement, or account switch after step 8 and **before dispatch** aborts a write with `not_signed_in` or `account_mismatch`; **after dispatch**, the write finishes under its snapshot. An in-flight read returns the snapshot account's data or `not_signed_in`, never one account's data labelled with another account's `accountId`. A write takes a private in-memory copy of the cookie value at Section 3.2 step 8, uses only that copy for its own polling and listing after dispatch, and drops it when the write ends or its budget expires; `Set-Cookie` updates received by that write go into its private copy only and are never merged into the shared holder. For any operation (read or write), a `Set-Cookie` header received when its snapshotted cookie generation is no longer current is never merged into the shared holder.
+- **Account and cookie snapshot invariant:** In every account-scoped operation (all operations except `refresh_cache`), `result.accountId` — when present — is the account snapshotted at Section 3.2 step 8. A sign-out, credential replacement, or account switch after step 8 and **before dispatch** aborts a write with `not_signed_in` or `account_mismatch`; **after dispatch**, the write finishes under its snapshot. An in-flight read returns the snapshot account's data or `not_signed_in`, never one account's data labelled with another account's `accountId`. A write takes a private in-memory copy of the cookie value at Section 3.2 step 8, uses only that copy for its own polling and listing after dispatch, and drops it when the write ends or its budget expires; `Set-Cookie` updates received by that write go into its private copy only and are never merged into the shared holder. For any operation (read or write), a `Set-Cookie` header received when its snapshotted cookie generation is no longer current is never merged into the shared holder.
 - **Folder ID (`parentFolderId`, `destinationFolderId`, `folders[].folderId`, `folderId`):** literal `"0"` (drive root) or `^[A-Za-z0-9_-]{1,128}$` *(character set to be confirmed against measured provider IDs)*.
 - **Building a child folder path from `list_folders`:** root (`folderId == "0"`) has path `"/"`; a child folder with normalized `name` under `parentPath` has path `parentPath == "/" ? "/" + name : parentPath + "/" + name`.
 - **Recommended caller sequence:**
@@ -308,7 +310,8 @@ All byte sizes are non-negative `Int64` integers in **bytes**. Every name and pa
   2. `list_folders` (first time only, or when changing destination; invoke `create_folder` only on an explicit "new folder" click);
   3. `inspect_share` (preview files, counts, `saveable`, and `hasEnoughSpace`);
   4. show the confirmation dialog in the player (QuarkFS shows no prompt);
-  5. `save_share` (using the confirmation ticket ID as `idempotencyKey`).
+  5. `save_share` (using the confirmation ticket ID as `idempotencyKey`);
+  6. open the saved path over WebDAV (following Section 8 rule 4).
 
 ### 4.1 `status` (read-only)
 
@@ -367,7 +370,7 @@ Response:
 Lists direct child folders inside a folder of the signed-in user's Quark Drive.
 
 - **Paging semantics:** `page` and `pageSize` address provider pages of **raw entries (files and folders combined)**; `folders` contains only the valid folder subset of that page and **may be empty while `hasMore` is `true`**. `hasMore` is `true` iff the provider returned a full raw page (`rawCount == pageSize`); clients keep paging until `hasMore == false`. Provider page-size limits are **not verified**.
-- **Unrepresentable folder names:** any folder whose engine-normalized name fails Section 8 segment rules is omitted from `folders` and counted in `skippedFolderCount`.
+- **Unrepresentable folder names:** any folder whose decoded/engine-normalized name cannot be determined with certainty (Section 8 rule 1) or fails Section 8 segment rules is omitted from `folders` and counted in `skippedFolderCount`; it is never guessed.
 - **Possible error kinds:** `entry_disabled`, `version_not_supported`, `unauthorized`, `invalid_request`, `not_signed_in`, `account_mismatch`, `busy`, `rate_limited`, `unknown_cause` (an unrecognized provider answer for a missing parent maps to `unknown_cause`, not `destination_missing`).
 
 **Request `params`:**
@@ -388,7 +391,7 @@ Lists direct child folders inside a folder of the signed-in user's Quark Drive.
 | `folders` | Array of Object | Yes | Direct child folders with valid engine-normalized names (`[{ "folderId", "name" }]`). |
 | `folders[].folderId` | String | Yes | `"0"` or `^[A-Za-z0-9_-]{1,128}$`. |
 | `folders[].name` | String | Yes | Engine-normalized folder name (single valid path segment). |
-| `skippedFolderCount` | Integer | Yes | Count of folders on this page omitted because their normalized name violated Section 8. |
+| `skippedFolderCount` | Integer | Yes | Count of folders on this page omitted because their normalized name could not be determined with certainty or violated Section 8. |
 | `page` | Integer | Yes | Current 1-based page number. |
 | `hasMore` | Boolean | Yes | `true` iff the underlying raw provider page was full. |
 
@@ -437,7 +440,7 @@ Inspects one Quark share link online before the player presents its confirmation
 - **Link normalization:** The **client** strips query parameters, fragments, and trailing slashes and passes `passcode` separately. QuarkFS rejects any non-canonical `shareUrl` with `invalid_request` (`field: "shareUrl"`) and never cleans a URL. A link that originally pointed to a subfolder inside a share becomes a save of the **whole share**; the player must tell the user that the whole share will be saved.
 - **Space reporting:** Insufficient space is reported via `hasEnoughSpace: false`, **never** via the `no_space` error.
 - **Saveability (`saveable`, `notSaveableReason`) *(Owner decision)*:** `saveable` is `false` when `topLevelItemCount == 0` (`notSaveableReason: "empty_share"`) or `topLevelItemCount > 100` (`notSaveableReason: "too_many_top_level_items"`), allowing the player to inform the user before confirmation and point the user to the Quark app.
-- **Path rules and skipped entries:** Section 8 syntax rules apply to `items[].relativePath` in its relative form (no leading `/`; the `2048`-byte limit is measured on the relative form). Any entry whose normalized path fails Section 8 is omitted from `items` and counted in `skippedItemCount`; `fileCount`, `folderCount`, and `totalSizeBytes` count every entry the provider reported (including skipped entries).
+- **Path rules and skipped entries:** Section 8 syntax rules apply to `items[].relativePath` in its relative form (no leading `/`; the `2048`-byte limit is measured on the relative form). Any entry whose normalized path fails Section 8 or cannot be determined with certainty (including every entry below such a directory) is omitted from `items` and counted in `skippedItemCount`; `fileCount`, `folderCount`, and `totalSizeBytes` count every entry the provider reported (including skipped entries).
 - **Possible error kinds:** `entry_disabled`, `version_not_supported`, `unauthorized`, `invalid_request`, `not_signed_in`, `account_mismatch`, `link_invalid`, `passcode_required`, `passcode_wrong`, `busy`, `rate_limited`, `unknown_cause`.
 
 **Request `params`:**
@@ -461,7 +464,7 @@ Inspects one Quark share link online before the player presents its confirmation
 | `fileCount` | Integer | Yes | Total non-directory files reported by provider (including any skipped from `items`; lower bound if `truncated == true`). |
 | `folderCount` | Integer | Yes | Total directories reported by provider (including any skipped from `items`; lower bound if `truncated == true`). |
 | `totalSizeBytes` | Int64 | Yes | Sum of reported file sizes in bytes (including any skipped from `items`; lower bound if `truncated == true`). |
-| `skippedItemCount` | Integer | Yes | Count of reported entries omitted from `items` because their normalized `relativePath` violated Section 8. |
+| `skippedItemCount` | Integer | Yes | Count of reported entries omitted from `items` because their normalized `relativePath` could not be determined with certainty or violated Section 8. |
 | `truncated` | Boolean | Yes | `true` if traversal hit caps (max depth `8`, max `20` pages, max `500` items). |
 | `freeBytes` | Int64 | Yes | Current drive free space in bytes (`/1/clouddrive/member`). |
 | `hasEnoughSpace` | Boolean or `null` | Yes | `false` if `freeBytes < totalSizeBytes`; `true` if `!truncated && freeBytes >= totalSizeBytes`; `null` if `truncated && freeBytes >= totalSizeBytes`. |
@@ -522,7 +525,7 @@ Response:
 Creates one empty folder inside an existing folder when the user explicitly clicks "new folder" (never at confirmation time).
 
 - **Authoritative parent resolution (Phase 1, `10 s` fixed pre-dispatch budget):** Before writing, QuarkFS resolves `parentFolderPath` from drive root `"0"` segment-by-segment via `/1/clouddrive/file/sort` (`pageSize = 200`; exact comparison on engine-normalized names with no case folding and no Unicode normalization; caps: depth `16`, `10` pages/segment, `20` total resolution pages). The resolved folder ID must equal `parentFolderId`; otherwise QuarkFS returns `destination_missing` with `reason` (`not_found`, `id_mismatch`, `ambiguous_name`, or `not_resolved_within_limits`) before consuming any write rate-limit slot. On success the resolved parent path equals `parentFolderPath`, and `folderPath` in the response is built from it.
-- **Existing name handling *(Engineering default)* (Phase 1):** QuarkFS lists `parentFolderId` (`pageSize = 200`, cap `10` pages within the `10 s` pre-dispatch budget), comparing engine-normalized names after **Unicode NFC normalization and case-folding (case-insensitive)** and erring toward collision detection. If any matching entry is not a folder, QuarkFS returns `invalid_request` (`field: "name"`). If two or more folders match, QuarkFS returns `destination_missing` with `reason: "ambiguous_name"`. If exactly one folder matches, QuarkFS sends no POST (consuming no write rate-limit slot and writing no dispatch record or journal entry) and returns that existing folder's `folderId`, its engine-normalized `name`, and `folderPath` built from that existing name, with `created: false` and `dirCacheRefreshed: false`. If the listing hits the `10`-page cap without completing, times out, or fails, QuarkFS refuses before dispatch (`unknown_cause` with `reason: "collision_check_incomplete"` on cap, `unknown_cause` with `reason: "timeout"` on expiry, or the corresponding pre-dispatch error such as `not_signed_in`/`unknown_cause` on provider or transport failure) and never proceeds as "no existing folder".
+- **Existing name handling *(Engineering default)* (Phase 1):** QuarkFS lists `parentFolderId` (`pageSize = 200`, cap `10` pages within the `10 s` pre-dispatch budget), comparing engine-normalized names after **Unicode NFC normalization and case-folding (case-insensitive)** and erring toward collision detection. If any matching entry is not a folder, QuarkFS returns `invalid_request` (`field: "name"`). If two or more folders match, QuarkFS returns `destination_missing` with `reason: "ambiguous_name"`. If exactly one folder matches, QuarkFS sends no POST (consuming no write rate-limit slot and writing no dispatch record or journal entry) and returns that existing folder's `folderId`, its engine-normalized `name`, and `folderPath` built from that existing name, with `created: false` and `dirCacheRefreshed: false`. If the listing hits the `10`-page cap without completing, times out, or fails, QuarkFS refuses before dispatch (`unknown_cause` with `reason: "collision_check_incomplete"` on cap, `unknown_cause` with `reason: "timeout"` on expiry, or the corresponding pre-dispatch error such as `not_signed_in`/`unknown_cause` on provider or transport failure) and never proceeds as "no existing folder". **Engineering default:** if no entry matches but an entry in `parentFolderId` has a name that cannot be decoded with certainty, refuse before dispatch (`unknown_cause`, `reason: "collision_check_incomplete"`).
 - **Name encoding, confirmed creation, and WebDAV `SIGHUP` (Phase 2, `10 s` fixed budget):** QuarkFS encodes `name` and decodes listings per Section 8 rule 1 (`encodeFileName` / `decodeFileName`). The new `folderId` is read from the `2xx` Drive-envelope answer (Section 5) of `POST /1/clouddrive/file`. If no valid `folderId` is present (or the POST fails/times out), the answer is `outcome_unknown`. Once a valid `folderId` is returned, the creation is confirmed (`ok: true`, `created: true`): QuarkFS polls the parent listing (`pageSize = 200`, `500 ms` interval) within the remaining Phase 2 budget; if `folderId` appears in time, QuarkFS sends `SIGHUP` to the ready **WebDAV engine child only** (`dirCacheRefreshed: true` iff sent); if the visibility poll does not see `folderId` before Phase 2 ends (or encounters a poll error), QuarkFS does not send `SIGHUP` and returns `ok: true`, `created: true`, `dirCacheRefreshed: false`.
 - **Possible error kinds:** `entry_disabled`, `version_not_supported`, `unauthorized`, `invalid_request`, `not_signed_in`, `account_mismatch`, `destination_missing`, `rate_limited`, `busy`, `outcome_unknown`, `unknown_cause`.
 
@@ -546,7 +549,7 @@ Creates one empty folder inside an existing folder when the user explicitly clic
 | `name` | String | Yes | Engine-normalized folder name. |
 | `folderPath` | String | Yes | Logical path built from QuarkFS's resolved parent path + `name`. |
 | `created` | Boolean | Yes | *(Engineering default)* `true` if newly created; `false` if a same-named folder already existed. |
-| `dirCacheRefreshed` | Boolean | Yes | `true` iff `SIGHUP` was sent to the ready WebDAV engine child after a confirmed creation and visibility poll. |
+| `dirCacheRefreshed` | Boolean | Yes | `true` iff `SIGHUP` was sent to the ready WebDAV engine child after a confirmed creation and visibility poll. Does not guarantee visibility (see Section 8 rule 4). |
 | `deduplicated` | Boolean | Yes | `true` if replayed from an in-memory completed idempotency record. |
 
 **Invented example:**
@@ -596,7 +599,7 @@ Saves one Quark share whole into a user-chosen destination folder, waits for the
   2. Fetch a fresh share token (`POST .../share/sharepage/token` — read-only, never a dispatch) and top-level share listing (`GET .../share/sharepage/detail`).
   3. Item-count check *(Owner decision)*: `0` top-level items → `share_not_saveable` (`empty_share`); `> 100` top-level items → `share_not_saveable` (`too_many_top_level_items`, because a single code-reading source reports the task result lists at most 100 new top-level IDs — not verified; batch splitting is never used); if `expectedTopLevelItemCount` was supplied and differs → `share_not_saveable` (`changed_since_inspection`).
   4. Authoritative destination path resolution: resolve `destinationFolderPath` from root `"0"` segment-by-segment via `/1/clouddrive/file/sort` (`pageSize = 200`; exact comparison on engine-normalized names with no case folding and no Unicode normalization; caps: depth `16`, `10` pages/segment, `20` total pages) and verify resolved ID equals `destinationFolderId` (else `destination_missing` with `reason`); on success the returned `destinationFolderPath` equals the supplied `destinationFolderPath`.
-  5. Name-collision check: **Owner decision:** list `destinationFolderId` (`pageSize = 200`, cap `10` pages within the Phase 1 budget) and compare every share top-level name against existing entries using engine-normalized, **Unicode NFC-normalized, case-insensitive** comparison (erring toward refusal → `share_not_saveable`, `reason: "name_conflict"`); this may be relaxed only after a measured sample shows that the provider renames safely. **Engineering default:** if the destination listing hits the `10`-page cap without finishing, times out, or fails, refuse before dispatch (`share_not_saveable` with `reason: "collision_check_incomplete"` on cap, `unknown_cause` with `reason: "timeout"` on expiry, or the corresponding pre-dispatch error such as `not_signed_in`/`unknown_cause` on provider or transport failure) and never proceed as "no collision".
+  5. Name-collision check: **Owner decision:** list `destinationFolderId` (`pageSize = 200`, cap `10` pages within the Phase 1 budget) and compare every share top-level name against existing entries using engine-normalized, **Unicode NFC-normalized, case-insensitive** comparison (erring toward refusal → `share_not_saveable`, `reason: "name_conflict"`); this may be relaxed only after a measured sample shows that the provider renames safely. **Engineering default:** if the destination listing hits the `10`-page cap without finishing, times out, or fails, refuse before dispatch (`share_not_saveable` with `reason: "collision_check_incomplete"` on cap, `unknown_cause` with `reason: "timeout"` on expiry, or the corresponding pre-dispatch error such as `not_signed_in`/`unknown_cause` on provider or transport failure) and never proceed as "no collision". **Engineering default:** if a share top-level name or an existing destination name cannot be decoded with certainty and no name conflict was found, refuse before dispatch (`share_not_saveable`, `reason: "collision_check_incomplete"`).
   6. Lower-bound space check: `save_share` does **not** walk share subdirectories. It calls `GET /1/clouddrive/member` (`freeBytes = max(0, total_capacity - use_capacity)`) and computes `requiredBytes` as the sum of sizes of top-level files in the share. Only when `requiredBytes > freeBytes` does it refuse pre-dispatch with `no_space` (`requiredBytes`, `freeBytes`). Otherwise the player relies on `inspect_share.hasEnoughSpace`, and any post-dispatch provider failure follows Section 5 (`outcome_unknown`).
   7. Run Section 3.2 steps 10–12 (journal capacity & rate-limit availability check, pre-dispatch persistence, consume write rate-limit slot and dispatch `POST .../share/sharepage/save`).
 - **Phase 2 — POST and task polling (fixed `90 s` budget; no carry-over):** The Drive API envelope check (Section 5) runs first on the save POST and on every poll; any envelope failure after dispatch is `outcome_unknown`. Poll `GET /1/clouddrive/task` with `task_id` and `retry_index=0` every `500 ms`. `data.status == 2` means completed (unmeasured for share saves); `data.status == 3` is handled as failure in the engine's task polling for download and share-creation tasks (not measured for share saves) and ends in `outcome_unknown`. Any other or missing `data.status` continues polling until the `90 s` budget ends (`outcome_unknown`, `reason: "task_timeout"`). A transient transport/5xx error on read-only polling may retry on the next tick up to `3` consecutive poll errors within the remaining budget before returning `outcome_unknown`; any refusal (`401`/`31001`/`403`/`429`) ends polling immediately with `outcome_unknown` (never marking signed-out, never re-POSTing).
@@ -605,9 +608,9 @@ Saves one Quark share whole into a user-chosen destination folder, waits for the
   - QuarkFS pages through `destinationFolderId` read-only via `GET /1/clouddrive/file/sort` (`pageSize = 200`, cap `20` total pages across Phase 3) and **keeps only entries whose `fid` is in the task's returned top-level IDs** (expected `save_as.save_as_top_fids`, path not measured); it never selects by name and never returns pre-existing entries. If some returned top-level IDs are not yet visible, QuarkFS re-polls the destination listing (`500 ms` interval, within the `30 s` budget and `20`-page cap) until all returned top-level IDs appear or a cap/budget expires. Matched top-level directories are expanded recursively by `fid` (`pageSize = 200`, max depth `8`, max `500` files, sharing the `20`-page and `30 s` caps).
   - **Completion without full IDs *(Owner decision)*:** If the task reports completion (`data.status == 2`) but top-level IDs are absent, malformed, or fewer than the top-level items sent, or Phase 3 hits its `30 s` budget / `20`-page cap: the save still returns `ok: true` with `listing: "unavailable"` (when no top-level IDs are usable or none resolved before expiry/cap, `savedItems: []`) or `listing: "truncated"` (when at least a partial subset resolved, or subdirectory expansion hit the `500`-file / depth-`8` / `20`-page cap, or fewer IDs than sent were returned and resolved); the player says the share was saved but the files were not found and points the user to the drive. QuarkFS still writes the success record and sends `SIGHUP`.
   - A completed save containing zero files (e.g., only empty folders) returns `ok: true`, `savedItems: []`, `savedFileCount: 0`, `skippedItemCount: 0`, `listing: "complete"`.
-  - Every resolved path is validated against Section 8; any file whose path violates Section 8 is omitted from `savedItems` and counted in `skippedItemCount` (the save remains `ok: true`).
+  - Every resolved path is validated against Section 8; any file whose path violates Section 8 is omitted from `savedItems` and counted in `skippedItemCount` (the save remains `ok: true`). A file below a directory whose name cannot be determined with certainty has no determinable path: the directory is still expanded by `fid` within the same caps, and each such file is omitted and counted in `skippedItemCount`.
   - `savedItems` is sorted **ascending by UTF-8 byte order of `path`**; the player chooses the file to play using its own ordering. When `listing != "complete"`, the player must not claim to have the first file/episode.
-  - **WebDAV `SIGHUP`:** After task completion (and Phase 3 listing attempt, whether or not the saved IDs could be listed), QuarkFS sends `SIGHUP` to the ready **WebDAV engine child only** (not Finder `cmount`). `dirCacheRefreshed` is `true` if and only if that `SIGHUP` was sent.
+  - **WebDAV `SIGHUP`:** After task completion (and Phase 3 listing attempt, whether or not the saved IDs could be listed), QuarkFS sends `SIGHUP` to the ready **WebDAV engine child only** (not Finder `cmount`). `dirCacheRefreshed` is `true` if and only if that `SIGHUP` was sent (see Section 8 rule 4 for visibility caveats and `refresh_cache`).
 - **Possible error kinds:** `entry_disabled`, `version_not_supported`, `unauthorized`, `invalid_request`, `not_signed_in`, `account_mismatch`, `link_invalid`, `passcode_required`, `passcode_wrong`, `no_space`, `destination_missing`, `share_not_saveable`, `rate_limited`, `busy`, `outcome_unknown`, `unknown_cause`.
 
 **Request `params`:**
@@ -635,9 +638,9 @@ Saves one Quark share whole into a user-chosen destination folder, waits for the
 | `savedItems[].isVideo` | Boolean | Yes | Best-effort video indicator; players may apply their own extension filter on `path`. |
 | `savedItems[].formatType` | String | No | Optional provider format/MIME string. |
 | `savedFileCount` | Integer | Yes | Number of valid files included in `savedItems`. |
-| `skippedItemCount` | Integer | Yes | Number of saved files omitted because their normalized path violated Section 8. |
+| `skippedItemCount` | Integer | Yes | Number of saved files omitted because their normalized path could not be determined with certainty or violated Section 8. |
 | `listing` | String | Yes | Closed set: `"complete"`, `"truncated"`, or `"unavailable"`. |
-| `dirCacheRefreshed` | Boolean | Yes | `true` iff `SIGHUP` was sent to the ready WebDAV engine child after task completion (whether or not saved IDs could be listed). Does not guarantee instantaneous WebDAV visibility (Section 8). |
+| `dirCacheRefreshed` | Boolean | Yes | `true` iff `SIGHUP` was sent to the ready WebDAV engine child after task completion (whether or not saved IDs could be listed). Does not guarantee visibility (see Section 8 rule 4). |
 | `deduplicated` | Boolean | Yes | `true` if replayed from an in-memory completed idempotency record. |
 
 **Invented example:**
@@ -685,11 +688,54 @@ Response:
 }
 ```
 
+### 4.6 `refresh_cache` (local only)
+
+**Owner decision:** this operation exists solely to make the local WebDAV engine re-read its directories; it writes nothing to the drive and sends no provider request itself. **Engineering default:** its rate limit, timeout, and result fields.
+
+- **Effect:** If the WebDAV engine child is ready, QuarkFS sends it one `SIGHUP` using the same exact PID/start-time verification as after `save_share`. It never signals the Finder-mount child and never starts or restarts an engine. An unready or stopped WebDAV engine is a normal answer (`ok: true`, both fields `false`).
+- **Scope and persistence:** Needs no sign-in, no cookie, no `accountId`, and no Keychain access; never returns `not_signed_in`, `account_mismatch`, or `credential_unavailable`; writes no journal entry and no record line; occupies neither a read slot nor the write slot (Section 2.5, Section 3.2).
+- **Request `params`:** `{}` (or omitted).
+- **Possible error kinds:** `entry_disabled`, `version_not_supported`, `unauthorized`, `invalid_request`, `busy` (connection limit only), `rate_limited`, `unknown_cause` (`reason: "timeout"`).
+- **A failure here never affects a finished write:** an error answer, lost connection, client timeout, or unavailable channel on `refresh_cache` means only that the local listing may be old. The client keeps showing the share as saved, never falls back to manual hand-off for it, never sends `save_share` again, and never treats it as `outcome_unknown`; this replaces the hand-off action of Sections 1 and 5 for this operation.
+
+**Response `result` *(Engineering default)*:**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `dirCacheRefreshed` | Boolean | Yes | `true` iff `SIGHUP` was sent to the ready WebDAV engine child (same meaning as Sections 4.4 and 4.5). Does not guarantee visibility (see Section 8 rule 4). |
+| `webdavRunning` | Boolean | Yes | Informational hint (`true` when QuarkFS's local WebDAV server is ready; same meaning as Section 4.1). |
+
+**Invented example:**
+
+Request:
+```json
+{
+  "protocolVersion": 1,
+  "requestId": "10000000-0000-4000-8000-000000000009",
+  "token": "example-per-launch-token-43-chars-012345678",
+  "op": "refresh_cache",
+  "params": {}
+}
+```
+
+Response:
+```json
+{
+  "protocolVersion": 1,
+  "requestId": "10000000-0000-4000-8000-000000000009",
+  "ok": true,
+  "result": {
+    "dirCacheRefreshed": true,
+    "webdavRunning": true
+  }
+}
+```
+
 ---
 
 ## 5. Error kinds and wire format
 
-**Drive API envelope success rule (normative for all `drive-pc.quark.cn` calls):** A provider call succeeds only when the HTTP status is `2xx`, the body is valid JSON, business `code == 0`, envelope `status` is in `{0, 200}`, and every required field for that step is present and non-empty. The business `code` in JSON is also read on `4xx` responses. The envelope check runs first on every write POST and every task poll; any envelope failure after dispatch (Section 3.2) is `outcome_unknown`.
+**Drive API envelope success rule (normative for all `drive-pc.quark.cn` calls):** A provider call succeeds only when the HTTP status is `2xx`, the body is valid JSON, business `code == 0`, envelope `status` is in `{0, 200}`, and every required field for that step is present and non-empty. The non-empty requirement does not apply to the entries array of a listing: an empty `data.list` is a valid empty page. The business `code` in JSON is also read on `4xx` responses. The envelope check runs first on every write POST and every task poll; any envelope failure after dispatch (Section 3.2) is `outcome_unknown`.
 
 Every error response carries `"ok": false` and `"error": { "kind": "<one of 16 wire strings>", ... }` with only the typed companion fields below. Error objects carry **no** `retryable` flag and never contain any item from Section 7. The mapping from provider codes to wire error kinds is provisional and lives in [ADR 0006 Section 8](decisions/0006-save-share-entry.md#8-error-classification-provisional).
 
@@ -709,11 +755,11 @@ Every error response carries `"ok": false` and `"error": { "kind": "<one of 16 w
 | `passcode_wrong` | Always before dispatch | Reserved until measured | *(none)* | Supplied passcode rejected. Prompt user to re-enter passcode; do not auto-retry. |
 | `no_space` | Always before dispatch | Only by local check | `requiredBytes?: Int64`, `freeBytes?: Int64` | Insufficient drive space (from `save_share` lower-bound check). Show required vs. free space; do not retry. |
 | `destination_missing` | Always before dispatch | Only by local check | `reason?: "not_found" \| "id_mismatch" \| "ambiguous_name" \| "not_resolved_within_limits"` (`id_mismatch` and `not_resolved_within_limits` belong to path resolution of `create_folder` and `save_share`; `ambiguous_name` belongs to path resolution and `create_folder`'s existing-name check) | Destination/parent path did not resolve to the supplied folder ID (or matched multiple folders). Refresh folder picker and ask user to choose again. |
-| `share_not_saveable` | Always before dispatch | Yes *(Owner decision; `collision_check_incomplete`: Engineering default)* | `reason: "too_many_top_level_items" \| "empty_share" \| "name_conflict" \| "changed_since_inspection"` *(Owner decision)* `\| "collision_check_incomplete"` *(Engineering default)* | Share cannot be saved as-is (empty, >100 top-level items, destination name conflict, incomplete collision listing, or share changed since inspection). Inform user (pointing the user to the Quark app for empty, over-cap, or changed shares); do not retry unchanged. |
-| `rate_limited` | Always before dispatch | Yes | `retryAfterSeconds: Int` | QuarkFS local limit reached (`6/min` `save_share`; *Engineering default:* `12/min` `create_folder`, `30/min` provider-backed reads; or full `< 24 h` journal). Wait at least `retryAfterSeconds`; never auto-retry writes. |
+| `share_not_saveable` | Always before dispatch | Yes *(Owner decision; `collision_check_incomplete`: Engineering default)* | `reason: "too_many_top_level_items" \| "empty_share" \| "name_conflict" \| "changed_since_inspection"` *(Owner decision)* `\| "collision_check_incomplete"` *(Engineering default)* | Share cannot be saved as-is (empty, >100 top-level items, destination name conflict, incomplete collision check, or share changed since inspection). Inform user (pointing the user to the Quark app for empty, over-cap, or changed shares); do not retry unchanged. |
+| `rate_limited` | Always before dispatch | Yes | `retryAfterSeconds: Int` | QuarkFS local limit reached (`6/min` `save_share`; *Engineering default:* `12/min` `create_folder`, `30/min` provider-backed reads, `10/min` `refresh_cache`; or full `< 24 h` journal). Wait at least `retryAfterSeconds`; never auto-retry writes. |
 | `busy` | Usually before dispatch; if returned because the same `idempotencyKey` is in progress, the original write may already have been dispatched | Yes | `retryAfterSeconds?: Int` | Over connection limit, read/write slot busy, or same `idempotencyKey` currently running. Surface busy state; for an in-progress `idempotencyKey`, keep the same key and if the original answer is lost treat the outcome as `outcome_unknown`; never silently auto-retry a write. |
 | `outcome_unknown` | Always after dispatch | Yes | `reason?: "transport_lost" \| "task_timeout" \| "unrecognized_provider_response" \| "provider_error_after_dispatch" \| "already_executed_before_restart"`, `httpStatus?: Int`, `providerCode?: Int` *("provider_error_after_dispatch" reason string and its numeric companion fields: Engineering default)* | Write was dispatched and completion could not be confirmed (including Phase 2 timeout, post-dispatch transport/TLS/redirect/envelope error, unmeasured POST provider error, or restart recovery). **Never auto-retry.** Tell user to check the destination folder manually. |
-| `unknown_cause` | Always before dispatch | Yes | `reason?: "identity_unavailable"` *(Engineering default)* `\| "credential_unavailable"` *(Engineering default)* `\| "timeout" \| "journal_corrupt" \| "collision_check_incomplete"` *(Engineering default)*, `httpStatus?: Int`, `providerCode?: Int` | Unrecognized/unmeasured provider error before dispatch, transport failure or timeout before dispatch (read ops or Phase 1 of writes), corrupt journal refusing writes, incomplete `create_folder` collision listing, unavailable plaintext cookie, or unavailable account ID. Never report as success; never auto-retry writes. |
+| `unknown_cause` | Always before dispatch | Yes | `reason?: "identity_unavailable"` *(Engineering default)* `\| "credential_unavailable"` *(Engineering default)* `\| "timeout" \| "journal_corrupt" \| "collision_check_incomplete"` *(Engineering default)*, `httpStatus?: Int`, `providerCode?: Int` | Unrecognized/unmeasured provider error before dispatch, transport failure or timeout before dispatch (read ops, `refresh_cache`, or Phase 1 of writes), corrupt journal refusing writes, incomplete `create_folder` collision check, unavailable plaintext cookie, or unavailable account ID. Never report as success; never auto-retry writes. |
 
 **Invented error examples:**
 
@@ -778,7 +824,7 @@ Every error response carries `"ok": false` and `"error": { "kind": "<one of 16 w
    - Record fields: `timestamp` (ISO-8601 UTC), `requestId`, `idempotencyKey`, `op`, `accountId`, `shareIdHash` (first 16 hex chars of HMAC-SHA256 under the `share-id-hash` subkey of `SaveShare-Salt.json`, omitted for `create_folder`), `destinationFolderId`, `savedFileCount`, `totalSizeBytes`, `outcome` (`"dispatched" | "not_sent" | "succeeded" | "outcome_unknown"`), `reason`, `dirCacheRefreshed`, and optional unverified diagnostic `peerPid`.
    - **Retention and clear action *(Owner decision)*:** `SaveShare-Records.jsonl` and `SaveShare-Journal.json` are retained when the switch is turned off or the user signs out; their location and retention are documented in `02 安装与使用.md`; QuarkFS offers a 「清除保存记录」 action in the window that clears **`SaveShare-Records.jsonl` (and its rotated backup) only — it never clears `SaveShare-Journal.json`** (journal entries leave only by `24 h` age); `运行记录` displays one line per save with time, file count, and outcome only.
 5. **Salt deletion consequence:** Deleting `SaveShare-Salt.json` causes QuarkFS to generate a new secret and changes every `accountId`, so remembered destinations in the player will fail with `account_mismatch` until the user selects a destination again.
-6. **Rate-limit windows:** Within one run, limits (`6/min` `save_share`; **Engineering default:** `12/min` `create_folder`, `30/min` provider-backed reads with `5 s` `status` cache) use `ContinuousClock`. **Engineering default:** after a restart, the 60-second write windows are rebuilt from the (future-clamped) wall-clock `dispatchedAt` timestamps in `SaveShare-Journal.json`. A write rate-limit slot is consumed only at step 12 dispatch, whatever the outcome; deduplicated replays and pre-dispatch rejections never consume a slot.
+6. **Rate-limit windows:** Within one run, limits (`6/min` `save_share`; **Engineering default:** `12/min` `create_folder`, `30/min` provider-backed reads with `5 s` `status` cache, `10/min` `refresh_cache`) use `ContinuousClock`. **Engineering default:** after a restart, the 60-second write windows are rebuilt from the (future-clamped) wall-clock `dispatchedAt` timestamps in `SaveShare-Journal.json`. A write rate-limit slot is consumed only at step 12 dispatch, whatever the outcome; deduplicated replays and pre-dispatch rejections never consume a slot. A `refresh_cache` slot is consumed by each request that reaches its rate-limit check and finds room, whether or not a signal is then sent; a request answered `rate_limited` consumes none.
 
 ---
 
@@ -796,7 +842,7 @@ Passcodes (`提取码`), per-launch channel tokens (`token`), share tokens (`sto
 
 All drive paths (`parentFolderPath`, `folderPath`, `destinationFolderPath`, `savedItems[].path`), share relative paths (`items[].relativePath`), and folder names (`folders[].name`, `create_folder` `name`) use the **engine-normalized logical UTF-8 form**:
 
-1. **Engine normalization:** QuarkFS decodes provider `file_name` values with the same pair of operations used by the pinned rclone Quark backend (`decodeFileName`: `html.UnescapeString` followed by rclone's default Quark `ConfigEncoding` `ToStandardName`) and encodes created folder names with `encodeFileName` (`FromStandardName` first, followed by `html.EscapeString`). Exact parity for edge-case characters is **not verified** against live Quark and `serve webdav` and must be checked with local engine fixtures during implementation.
+1. **Engine normalization:** QuarkFS decodes provider `file_name` values with the same pair of operations used by the pinned rclone Quark backend (`decodeFileName`: `html.UnescapeString` followed by rclone's default Quark `ConfigEncoding` `ToStandardName`) and encodes created folder names with `encodeFileName` (`FromStandardName` first, followed by `html.EscapeString`). A folder or file name whose decoded form QuarkFS cannot determine with certainty (for example an HTML character reference outside QuarkFS's fixed table) is not representable and is never guessed: in results it is omitted and counted in `skippedFolderCount` or `skippedItemCount`; in path resolution it never matches a segment; in the collision and existing-name checks it leaves the check incomplete (Sections 4.4 and 4.5). Exact parity for edge-case characters is **not verified** against live Quark and `serve webdav` and must be checked with local engine fixtures during implementation.
 2. **Syntax invariants:**
    - Drive paths must start with `/` and be at most `2048` UTF-8 bytes; root is `"/"`. Non-root drive paths have no trailing `/`, no empty segments (`//`), and no `.` or `..` segments.
    - Relative share paths (`inspect_share` `items[].relativePath`) follow the same segment and character rules without a leading `/`, with the `2048`-byte limit measured on the relative form.
@@ -808,4 +854,9 @@ All drive paths (`parentFolderPath`, `folderPath`, `destinationFolderPath`, `sav
 4. **Building a WebDAV playback address (non-normative):**
    - QuarkFS returns only logical relative paths on this channel; a player may either open a path directly over its existing authenticated loopback WebDAV connection (`127.0.0.1:<port>`) or list the parent folder over WebDAV.
    - One valid direct-URL construction: split `savedItems[i].path` on `/` (dropping the leading empty segment), percent-encode each segment individually per RFC 3986 `pchar` (encoding UTF-8 bytes, spaces as `%20`, `%` as `%25`, `#` as `%23`, `?` as `%3F`, keeping `/` only between segments), and join onto `http://127.0.0.1:<port>/`. Example: `"/剧集/晴空物语/晴空物语.S01E01.mkv"` on port `8686` becomes `http://127.0.0.1:8686/%E5%89%A7%E9%9B%86/%E6%99%B4%E7%A9%BA%E7%89%A9%E8%AF%AD/%E6%99%B4%E7%A9%BA%E7%89%A9%E8%AF%AD.S01E01.mkv`.
-   - Because `dirCacheRefreshed: true` means `SIGHUP` was delivered asynchronously to the ready WebDAV engine child after task completion (or confirmed `create_folder` visibility) and does not guarantee instantaneous freshness, a player should treat HTTP `404` on a just-saved WebDAV path as retryable for a short bounded period (read-only retries only). When `dirCacheRefreshed == false`, inform the user that the share was saved to Quark Drive but may require restarting the local WebDAV connection in QuarkFS (or waiting for cache expiry) before playback.
+   - `dirCacheRefreshed: true` says only that `SIGHUP` was sent to the ready WebDAV engine child; it does not say that the new item is visible. While any WebDAV client has an unfinished read of a file (for example paused playback), the listing of that file's folder and of every folder above it (always including the root `/`) stays as it was until the directory cache expires, and QuarkFS cannot detect this.
+   - A player that had a file open from this WebDAV server when the save finished, or has opened one since, closes any that is still open when the user opens the new item, waits at least `100 ms`, calls `refresh_cache` once, and then opens the new path; otherwise it opens the new path directly. In either case, if the answer is HTTP `404` or the item is absent from a WebDAV listing of its folder, the player makes at most three further attempts: pause (about `300 ms`, `1 s`, `2 s`), call `refresh_cache` once, open or list again. An error answer or `dirCacheRefreshed: false` from `refresh_cache` ends the automatic attempts; later attempts are made only when the user asks for one.
+   - The player then says that the share is saved and the file is not visible yet; if the last `refresh_cache` answered `dirCacheRefreshed: true`, it adds that another playback connection probably keeps the folder open and should be closed. It never reports "not saved" and never sends `save_share` again because of a missing file.
+   - After `save_share`, `dirCacheRefreshed: false` means only that no signal was sent: the player calls `refresh_cache` once before the first open and then follows the steps above. Only if `refresh_cache` answers `webdavRunning: false` does it tell the user that the share is saved and that the local WebDAV connection must be started in QuarkFS before playback.
+   - When `listing != "complete"`, and after `outcome_unknown` (for which QuarkFS sends no signal), there may be no path to open: before showing `destinationFolderPath` from a WebDAV listing, the player closes its open files, waits at least `100 ms`, and calls `refresh_cache` once. An item absent from that listing does not show that nothing was saved.
+   - An empty `200` answer for a saved item with a size above zero means that the engine still holds a cached copy of an earlier file at the same path. The player treats the item as not playable yet, not as an empty file, and does not save it again.
