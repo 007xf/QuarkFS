@@ -330,6 +330,7 @@ private func checkCorrupt(_ base: URL) throws {
         for step in [{ _ = try journal.earlier(ticket(5)) }, { try journal.checkRoom(ticket(5)) }, { try journal.begin(ticket(5)) }] as [() throws -> Void] {
             try expect(failure(step)?.reason == .journalCorrupt, "no write with a damaged journal: \(name)")
         }
+        try expect(journal.pause.map { if case let .until(end) = $0 { abs(end.timeIntervalSince(desk.clocks.wall) - day) < 60 } else { false } } == true, "the window can say until when: \(name)")
         try expect(mode(desk.file) == nil && desk.moved.count == 1, "a damaged journal is moved aside: \(name)")
         try expect(desk.moved.first.map { mode(desk.folder.appendingPathComponent($0)) } == before, "its mode is not repaired: \(name)")
         try expect(failure { _ = try desk.launch().earlier(ticket(5)) }?.reason == .journalCorrupt && desk.moved.count == 1, "nor after the next launch: \(name)")
@@ -337,6 +338,7 @@ private func checkCorrupt(_ base: URL) throws {
         try expect(failure { _ = try journal.earlier(ticket(5)) }?.reason == .journalCorrupt, "for 24 hours: \(name)")
         desk.clocks.pass(120)
         try expect(try isNew(journal.earlier(ticket(5))) && isNew(desk.launch().earlier(ticket(5))), "but not longer: \(name)")
+        try expect(journal.pause == nil, "and no more: \(name)")
         try journal.begin(ticket(5))
         try expect(try desk.states() == ["dispatched_unknown"], "a new journal starts: \(name)")
     }
@@ -355,6 +357,7 @@ private func checkCorrupt(_ base: URL) throws {
     let blind = unseen.launch()
     chmod(unseen.folder.path, 0o700)
     try expect(failure { _ = try blind.earlier(ticket(5)) }?.reason == .journalCorrupt, "no write if the folder cannot be read")
+    try expect(blind.pause == .untilRestart, "which only a restart can change")
 
     // The clock was wrong when the file was damaged. Its time may not put off the end with every launch.
     let wrong = try Desk(base)
@@ -385,6 +388,7 @@ private func checkCorrupt(_ base: URL) throws {
     fixed.writable(true)
     fixed.clocks.pass(2 * day)
     try expect(failure { _ = try journalOfRun.earlier(ticket(5)) }?.reason == .journalCorrupt, "a damaged journal that cannot be moved stops writes for the whole run")
+    try expect(journalOfRun.pause == .untilRestart, "and says so")
     try expect(try Data(contentsOf: fixed.file) == Data("journal".utf8), "and stays as it is")
     try expect(try isNew(fixed.launch().earlier(ticket(5))) && fixed.moved.count == 1, "the next launch moves it")
 }
@@ -425,6 +429,17 @@ private func checkRecords(_ base: URL) throws {
     try desk.records.clear()
     try desk.records.append(whole)
     try expect(try desk.recorded().count == 1, "records start again")
+
+    // The run log hears of each end once, even if the records cannot be written.
+    final class Heard: @unchecked Sendable { var events = [SaveShareEntry.Event]() }
+    let heard = Heard(), deaf = SaveShareRecords(file: desk.folder, report: { heard.events.append($0) })
+    for (op, outcome, reason) in [(.saveShare, .dispatched, nil), (.saveShare, .notSent, .timeout), (.saveShare, .succeeded, nil), (.createFolder, .succeeded, nil),
+                                  (.createFolder, .outcomeUnknown, .timeout), (.saveShare, .outcomeUnknown, .alreadyExecutedBeforeRestart)] as [(SaveShareWriteOp, SaveShareRecord.Outcome, SaveShareReason?)] {
+        let record = SaveShareRecord(time: desk.clocks.wall, requestId: nil, ticket: ticket(1, op), savedFileCount: outcome == .succeeded ? 3 : nil, outcome: outcome, reason: reason)
+        try expect((try? deaf.append(record)) == nil, "a folder is no file for records")
+    }
+    try expect(heard.events == [.saved(files: 3), .createdFolder, .unclear(isFolder: true, isFromEarlierRun: false), .unclear(isFolder: false, isFromEarlierRun: true)],
+               "what the run log hears: \(heard.events)")
 
     let own = desk.folder.appendingPathComponent("own")
     for (name, damage) in [("link", { symlink(own.path, desk.lines.path) }), ("second name", { link(own.path, desk.lines.path) }),

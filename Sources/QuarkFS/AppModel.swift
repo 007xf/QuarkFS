@@ -65,7 +65,38 @@ struct SystemServices: Sendable {
         (EngineLocator.isMacFUSEInstalled, EngineLocator.isMacFUSEReady)
     }
 
+    var saveShareSession: @Sendable () -> URLSessionConfiguration = { .ephemeral }
+
     static let live = SystemServices()
+}
+
+/// What the window says about the entry that players use to save shares.
+enum SaveShareStatus: Equatable {
+    case off, on, unreadableCredential, failed(isPathTooLong: Bool), paused(SaveShareEntry.Pause)
+
+    var notice: String? {
+        switch self {
+        case .off, .on: nil
+        case .unreadableCredential: "读取不到登录信息，播放器暂时不能转存。请允许 QuarkFS 读取钥匙串，然后重试。"
+        case .failed(isPathTooLong: true): "个人文件夹的路径太长，无法开启播放器转存。"
+        case .failed: "未能开启转存入口，请重试。如果仍然失败，请重新启动 QuarkFS。"
+        case let .paused(.until(end)):
+            "保存已暂停：防止重复保存的记录文件损坏，已另存。为避免同一个分享存两次，\(Self.clock.string(from: end)) 后自动恢复。查看分享和目录不受影响。"
+        case .paused(.untilRestart):
+            "保存已暂停：防止重复保存的记录文件损坏，而且无法另存。请确认磁盘可以写入，然后重新启动 QuarkFS。查看分享和目录不受影响。"
+        }
+    }
+    var canRetry: Bool { self == .unreadableCredential || self == .failed(isPathTooLong: false) }
+
+    /// "明天 14:05"
+    private static let clock: DateFormatter = {
+        let clock = DateFormatter()
+        clock.locale = Locale(identifier: "zh_CN")
+        clock.dateStyle = .medium
+        clock.timeStyle = .short
+        clock.doesRelativeDateFormatting = true
+        return clock
+    }()
 }
 
 @MainActor
@@ -110,6 +141,7 @@ final class AppModel: ObservableObject {
     @Published var cookieInput = ""
     @Published var showingLogin = false
     @Published private(set) var isCheckingForUpdates = false
+    @Published private(set) var saveShareStatus = SaveShareStatus.off
     @Published private(set) var updateResult: UpdateChecker.Result?
     @Published private(set) var knownNewerRelease: UpdateChecker.Release?
     @Published private(set) var automaticUpdateBanner: UpdateChecker.Release?
@@ -163,6 +195,20 @@ final class AppModel: ObservableObject {
     private var activeMountPath: String?
     private var infuseBridgeSettings: AppSettings?
     private var cachedObscuredCookie: String?
+    /// The entry that players use to save shares, from the launch on.
+    private var saveShare: SaveShareEntry?
+    /// Where the switch has been applied; the setting can be ahead of it.
+    private var isSaveShareOn = false
+    private var saveShareFailure: SaveShareStatus?
+    private var isCredentialUnreadable = false
+    /// The Keychain may ask the user, so its answer can come after a later
+    /// sign-in, sign-out or turn of the switch. Such an answer is not used.
+    private var credentialRevision: UInt64 = 0
+    private var credentialRead: Task<Void, Never>?
+    /// What the launch found in the Keychain, until the engine has it too, so
+    /// that macOS does not ask twice.
+    private var launchCredential: Result<String?, Error>?
+    private var isLaunching = false
     private var hasBootstrapped = false
     private var quitGeneration: UInt64 = 0
     private var isShuttingDown = false
@@ -383,6 +429,8 @@ final class AppModel: ObservableObject {
         guard !hasBootstrapped else { return }
         hasBootstrapped = true
         let lifetime = quitGeneration
+        isLaunching = true
+        defer { isLaunching = false; launchCredential = nil }
         do {
             try paths.prepare()
         } catch {
@@ -392,6 +440,9 @@ final class AppModel: ObservableObject {
         // A crash or force quit skips the cleanup on quit. Each engine start
         // writes the config again, so a leftover copy or temp file is never needed.
         RuntimeConfiguration.remove(at: paths.runtimeConfig)
+        await prepareSaveShare(lifetime)
+        // By itself: the entry is open now, also if this launch gets no further.
+        Task { await readSaveShareCredential() }
         await refreshPreflight()
         guard !Task.isCancelled, !isShuttingDown, lifetime == quitGeneration else { return }
         refreshCacheUsage()
@@ -552,6 +603,7 @@ final class AppModel: ObservableObject {
     }
 
     func persistSettings() async {
+        let isTurnedOn = applySaveShareSwitch()
         let shouldRestartBridge = infuseBridgeProcess?.isRunning == true && infuseBridgeSettings.map {
             $0.profile != settings.profile
                 || $0.autoCleanup != settings.autoCleanup
@@ -581,6 +633,124 @@ final class AppModel: ObservableObject {
             Task { @MainActor [weak self] in
                 await self?.checkForUpdatesAutomaticallyIfDue()
             }
+        }
+        if isTurnedOn { await readSaveShareCredential() }
+    }
+
+    private func prepareSaveShare(_ lifetime: UInt64) async {
+        let paths = paths, version = runningVersion ?? "", store = credentialStore, session = system.saveShareSession
+        let report: @Sendable (SaveShareEntry.Event) -> Void = { [weak self] event in
+            Task { @MainActor [weak self] in self?.appendLog(Self.text(event)) }
+        }
+        let entry = await Task.detached {
+            try? SaveShareEntry(paths: paths, appVersion: version, session: session(), credentialPresent: { try store.contains() }, report: report)
+        }.value
+        // Not if the window has been closed or a quit has only begun: the app may go on.
+        guard lifetime == quitGeneration else { return }
+        saveShare = entry
+        if settings.allowPlayerSaveShare {
+            openSaveShare()
+        } else {
+            do { try entry?.launchClosed() }
+            catch { appendLog("无法更新播放器转存的状态文件：\(error.localizedDescription)") }
+        }
+        if case let .until(end) = entry?.pause {
+            Task { [weak self] in
+                try? await Task.sleep(for: .seconds(max(0, end.timeIntervalSinceNow) + 0.1))
+                self?.updateSaveShareStatus()
+            }
+        }
+    }
+
+    /// True if it has been turned on.
+    private func applySaveShareSwitch() -> Bool {
+        guard settings.allowPlayerSaveShare != isSaveShareOn else { return false }
+        if settings.allowPlayerSaveShare { openSaveShare(); return true }
+        isSaveShareOn = false
+        dropCredentialRead()
+        do { try saveShare?.close() }
+        catch { appendLog("播放器转存已关闭，但未能清理它的运行文件：\(error.localizedDescription)") }
+        updateSaveShareStatus()
+        return false
+    }
+
+    private func openSaveShare() {
+        isSaveShareOn = true
+        saveShareFailure = nil
+        do {
+            guard let saveShare else { throw CocoaError(.featureUnsupported) }
+            try saveShare.open()
+        } catch {
+            saveShareFailure = .failed(isPathTooLong: (error as? POSIXError)?.code == .ENAMETOOLONG)
+            appendLog("未能开启播放器转存：\(error.localizedDescription)")
+        }
+        updateSaveShareStatus()
+    }
+
+    /// Looks into the Keychain for the entry: at the launch, when the switch is
+    /// turned on and when the user tries again, never for a player's request.
+    private func readSaveShareCredential() async {
+        guard isSaveShareOn, saveShareFailure == nil else { return }
+        if let credentialRead { return await credentialRead.value }
+        let revision = credentialRevision, store = credentialStore
+        let read = Task {
+            let found = await Task.detached { Result { try store.load() } }.value
+            guard revision == credentialRevision else { return }
+            credentialRead = nil
+            if case let .success(cookie) = found { saveShare?.install(cookie ?? "") } else { isCredentialUnreadable = true }
+            if isLaunching { launchCredential = found }
+            updateSaveShareStatus()
+        }
+        credentialRead = read
+        await read.value
+    }
+
+    /// What was read, or is being read, is no longer the sign-in to use.
+    private func dropCredentialRead() {
+        credentialRevision &+= 1
+        credentialRead = nil
+        launchCredential = nil
+        isCredentialUnreadable = false
+    }
+
+    /// After signing in, or out with nil.
+    private func replaceSaveShareCredential(_ cookie: String?) {
+        dropCredentialRead()
+        if let cookie, isSaveShareOn, saveShareFailure == nil { saveShare?.install(cookie) } else { saveShare?.forgetCookie() }
+        updateSaveShareStatus()
+    }
+
+    private func updateSaveShareStatus() {
+        if !isSaveShareOn { saveShareStatus = .off }
+        else if let saveShareFailure { saveShareStatus = saveShareFailure }
+        else if isCredentialUnreadable { saveShareStatus = .unreadableCredential }
+        else if let pause = saveShare?.pause { saveShareStatus = .paused(pause) }
+        else { saveShareStatus = .on }
+    }
+
+    func retrySaveShare() async {
+        guard saveShareStatus.canRetry else { return }
+        isCredentialUnreadable = false
+        if saveShareFailure == nil { updateSaveShareStatus() } else { openSaveShare() }
+        await readSaveShareCredential()
+    }
+
+    /// The records are for the user only; what prevents saving twice stays.
+    func clearSaveRecords() {
+        guard let saveShare else { return }
+        do {
+            try saveShare.clearRecords()
+            appendLog("已清除保存记录")
+        } catch { appendLog("无法清除保存记录：\(error.localizedDescription)") }
+    }
+
+    static func text(_ event: SaveShareEntry.Event) -> String {
+        switch event {
+        case let .saved(files?) where files > 0: "转存完成：\(files) 个文件"
+        case .saved: "转存完成，但没有找到文件，请到网盘里查看"
+        case .createdFolder: "已新建文件夹"
+        case let .unclear(isFolder, isFromEarlierRun):
+            "\(isFromEarlierRun ? "上次退出前的" : "")\(isFolder ? "新建文件夹" : "转存")结果未知，请到网盘里查看"
         }
     }
 
@@ -822,6 +992,7 @@ final class AppModel: ObservableObject {
             showingLogin = false
             RuntimeConfiguration.remove(at: paths.runtimeConfig)
             appendLog(message)
+            replaceSaveShareCredential(cookie)
             await startCommittedBridge()
             return true
         } catch {
@@ -845,6 +1016,7 @@ final class AppModel: ObservableObject {
             cachedObscuredCookie = nil
             RuntimeConfiguration.remove(at: paths.runtimeConfig)
             appendLog("已从钥匙串删除夸克登录信息")
+            replaceSaveShareCredential(nil)
             _ = await checkPreflight()
         } catch {
             status = .failed(error.localizedDescription)
@@ -1229,6 +1401,7 @@ final class AppModel: ObservableObject {
             switch isCurrent() && !Task.isCancelled ? result : .cancelled {
             case .ready:
                 infuseBridgeRunning = true
+                saveShare?.use(record)
                 infuseBridgeDetail = "已就绪 · 127.0.0.1:\(bridgeSettings.infusePort)"
                 appendLog("Infuse 本机连接已通过目录读取检查")
                 return
@@ -1349,7 +1522,11 @@ final class AppModel: ObservableObject {
         if let cachedObscuredCookie {
             return cachedObscuredCookie
         }
-        guard let cookie = try credentialStore.load(), !cookie.isEmpty else {
+        // The switch can have been turned off and on again meanwhile, with a new question.
+        while let credentialRead { await credentialRead.value }
+        let found = launchCredential ?? Result { try credentialStore.load() }
+        launchCredential = nil
+        guard let cookie = try found.get(), !cookie.isEmpty else {
             throw QuarkLoginError.missingCookie
         }
         let result = try await Task.detached {
@@ -1407,7 +1584,11 @@ final class AppModel: ObservableObject {
         }
         RuntimeConfiguration.remove(at: paths.runtimeConfig)
         quitGeneration &+= 1
+        dropCredentialRead()
         stopAutomaticUpdateSchedule()
+        // Whatever this leaves names a process that is gone.
+        try? saveShare?.quit()
+        saveShare = nil
         return true
     }
 

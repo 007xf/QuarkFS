@@ -128,10 +128,11 @@ final class WriteRig {
     var folder: URL { rig.directory }
 
     init(_ base: URL, _ drive: SaveShareDrive = .init(), at directory: URL? = nil, limits adjust: (inout SaveShareLimits) -> Void = { _ in },
-         now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }, wall: @escaping @Sendable () -> Date = { Date() }) async throws {
+         now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }, wall: @escaping @Sendable () -> Date = { Date() },
+         report: @escaping @Sendable (SaveShareEntry.Event) -> Void = { _ in }) async throws {
         self.drive = drive
         let engine = engine
-        rig = try ProviderRig(base, at: directory, limits: { $0.pollInterval = 0.01; adjust(&$0) }, refresh: { engine.signal() }, now: now, wall: wall, drive.answer)
+        rig = try ProviderRig(base, at: directory, limits: { $0.pollInterval = 0.01; adjust(&$0) }, refresh: { engine.signal() }, now: now, wall: wall, report: report, drive.answer)
         let status = try await rig.call("status")
         guard let id = status.result["accountId"] as? String else { throw ProviderCheck("no account: \(status.error)") }
         account = id

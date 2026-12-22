@@ -92,6 +92,10 @@ elif "webdav" in args:
         os._exit(143)
 
     signal.signal(signal.SIGTERM, stop)
+    refreshes = support / "webdav-refresh-count"
+    # Like the real engine, forget directory listings on SIGHUP and go on.
+    signal.signal(signal.SIGHUP, lambda *_: refreshes.write_text(
+        str(int(refreshes.read_text()) + 1 if refreshes.exists() else 1)))
     # Like rclone serve, require Basic authentication when the engine receives
     # a user and password, and allow anonymous access otherwise.
     user, password = os.environ.get("RCLONE_USER"), os.environ.get("RCLONE_PASS")
@@ -112,6 +116,10 @@ elif "webdav" in args:
         def do_PROPFIND(self):
             if not self.authorized():
                 return
+            # An engine that listens, but is not ready for a while.
+            while (support / "webdav-hold-listing").exists():
+                (support / "webdav-listing-held").touch()
+                time.sleep(0.02)
             # A running engine that cannot list the drive, for example after
             # Quark rejected the session, or an unrelated non-DAV service.
             failure = support / "webdav-failure-mode"

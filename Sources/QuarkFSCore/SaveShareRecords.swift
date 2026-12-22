@@ -14,6 +14,14 @@ package struct SaveShareRecord: Encodable {
         self.shareIdHash = shareIdHash; self.destinationFolderId = destinationFolderId; self.savedFileCount = savedFileCount
         self.totalSizeBytes = totalSizeBytes; self.outcome = outcome; self.reason = reason; self.dirCacheRefreshed = dirCacheRefreshed
     }
+    /// What the run log says of it.
+    fileprivate var event: SaveShareEntry.Event? {
+        switch outcome {
+        case .dispatched, .notSent: nil
+        case .succeeded: op == .createFolder ? .createdFolder : .saved(files: savedFileCount)
+        case .outcomeUnknown: .unclear(isFolder: op == .createFolder, isFromEarlierRun: reason == .alreadyExecutedBeforeRestart)
+        }
+    }
     package static func shareIdHash(_ share: String, salt: URL) throws -> String {
         String(try SaveShareAccount.mac("share-id-hash", share, at: salt).prefix(16))
     }
@@ -23,12 +31,15 @@ package struct SaveShareRecord: Encodable {
 /// It decides nothing: that is the journal's part.
 package final class SaveShareRecords: @unchecked Sendable {
     private let file: URL, backup: URL, limits: SaveShareLimits, lock = NSLock()
-    package init(file: URL, limits: SaveShareLimits = .init()) {
-        self.file = file; self.limits = limits
+    private let report: @Sendable (SaveShareEntry.Event) -> Void
+    package init(file: URL, limits: SaveShareLimits = .init(), report: @escaping @Sendable (SaveShareEntry.Event) -> Void = { _ in }) {
+        self.file = file; self.limits = limits; self.report = report
         backup = file.deletingPathExtension().appendingPathExtension("1").appendingPathExtension(file.pathExtension)
     }
 
     package func append(_ record: SaveShareRecord) throws {
+        // The run log says it even if the file cannot.
+        if let event = record.event { report(event) }
         let line = try JSONEncoder().encode(record) + [10]
         try lock.withLock {
             var (fd, size) = try open()

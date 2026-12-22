@@ -443,6 +443,24 @@ private func checkOneAtATime(_ base: URL) async throws {
     _ = try await rig.rig.call("status")
     try expect(rig.calls.last == .member, "however it has ended")
 
+    // A repetition may hear of the end before the write itself has answered.
+    final class Hold: @unchecked Sendable {
+        let reached = DispatchSemaphore(value: 0), goOn = DispatchSemaphore(value: 0)
+        func wait() { reached.signal(); _ = goOn.wait(timeout: .now() + 5) }
+    }
+    for isLost in [false, true] {
+        let hold = Hold(), rig = try await WriteRig(base, limits: { $0.statusCache = 60 }, report: { _ in hold.wait() })
+        if isLost { rig.drive.instead { if case .createFolder = $0 { return Drive.json(["code": 5, "status": 500], 500) }; return nil } }
+        let first = Task { try await rig.createFolder() }
+        try expect(await eventually { hold.reached.wait(timeout: .now()) == .success }, "the end is known, the answer is not out")
+        let repeated = try await rig.createFolder()
+        try expect(isLost ? repeated.fails("outcome_unknown", ["reason": "provider_error_after_dispatch", "httpStatus": 500, "providerCode": 5]) : repeated.result["deduplicated"] as? Bool == true, "a repetition is told: \(repeated)")
+        _ = try await rig.rig.call("status")
+        try expect(rig.calls.last == .member, "and no status after it knows only the old space")
+        hold.goOn.signal()
+        _ = try await first.value
+    }
+
     // A status that began before the end of the write knows only the old space.
     let status = try await WriteRig(base, limits: { $0.statusCache = 60 })
     let gate = Gate(), end = Gate()

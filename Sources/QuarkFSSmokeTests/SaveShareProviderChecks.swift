@@ -38,9 +38,10 @@ private func json(_ text: String, _ status: Int = 200, setCookie: [String] = [])
 /// The files of one support directory, as an app start opens them.
 struct SaveShareTestFiles {
     let salt: URL, journal: SaveShareJournal, records: SaveShareRecords
-    init(_ folder: URL, _ limits: SaveShareLimits = .init(), now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }, wall: @escaping @Sendable () -> Date = { Date() }) {
+    init(_ folder: URL, _ limits: SaveShareLimits = .init(), now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }, wall: @escaping @Sendable () -> Date = { Date() },
+         report: @escaping @Sendable (SaveShareEntry.Event) -> Void = { _ in }) {
         salt = folder.appendingPathComponent("SaveShare-Salt.json")
-        records = SaveShareRecords(file: folder.appendingPathComponent("SaveShare-Records.jsonl"), limits: limits)
+        records = SaveShareRecords(file: folder.appendingPathComponent("SaveShare-Records.jsonl"), limits: limits, report: report)
         journal = SaveShareJournal(file: folder.appendingPathComponent("SaveShare-Journal.json"), records: records, limits: limits, now: now, wall: wall)
     }
 }
@@ -59,14 +60,14 @@ final class ProviderRig {
     /// With the directory of an earlier rig this one is the next launch.
     init(_ base: URL, at earlier: URL? = nil, limits adjust: (inout SaveShareLimits) -> Void = { _ in }, running: @escaping @Sendable () -> Bool = { false },
          refresh: @escaping @Sendable () -> Bool = { false }, now: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
-         wall: @escaping @Sendable () -> Date = { Date() }, _ answer: @escaping SaveShareStub.Answer) throws {
+         wall: @escaping @Sendable () -> Date = { Date() }, report: @escaping @Sendable (SaveShareEntry.Event) -> Void = { _ in }, _ answer: @escaping SaveShareStub.Answer) throws {
         directory = earlier ?? base.appendingPathComponent(UUID().uuidString)
         if earlier == nil { try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]) }
         var limits = SaveShareLimits()
         limits.statusCache = 0
         adjust(&limits)
         stub = SaveShareStub(answer)
-        let files = SaveShareTestFiles(directory, limits, now: now, wall: wall)
+        let files = SaveShareTestFiles(directory, limits, now: now, wall: wall, report: report)
         processor = SaveShareProcessor(holder: holder, provider: SaveShareProviderClient(configuration: stub.configuration),
                                        saltFile: files.salt, journal: files.journal, records: files.records,
                                        credentialPresent: { [credential] in try credential.isPresent() }, webDAVRunning: running, refreshWebDAV: refresh, appVersion: { "fixture" }, limits: limits, now: now)

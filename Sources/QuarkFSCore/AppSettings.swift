@@ -95,6 +95,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
         didSet { infusePort = Self.normalizedPort(infusePort) }
     }
     public var automaticUpdateCheck: Bool
+    /// Players on this Mac may save shares and create folders.
+    public var allowPlayerSaveShare: Bool
 
     public init(
         mountPath: String = FileManager.default.homeDirectoryForCurrentUser
@@ -104,7 +106,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
         cleanupDelaySeconds: Int = 60,
         openFinderAfterMount: Bool = true,
         infusePort: Int = 8686,
-        automaticUpdateCheck: Bool = true
+        automaticUpdateCheck: Bool = true,
+        allowPlayerSaveShare: Bool = false
     ) {
         self.mountPath = mountPath
         self.profile = profile
@@ -113,13 +116,14 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.openFinderAfterMount = openFinderAfterMount
         self.infusePort = Self.normalizedPort(infusePort)
         self.automaticUpdateCheck = automaticUpdateCheck
+        self.allowPlayerSaveShare = allowPlayerSaveShare
     }
 
     private static func normalizedDelay(_ value: Int) -> Int { min(600, max(15, value)) }
     private static func normalizedPort(_ value: Int) -> Int { (1024...65535).contains(value) ? value : 8686 }
 
     private enum CodingKeys: String, CodingKey {
-        case mountPath, profile, autoCleanup, cleanupDelaySeconds, openFinderAfterMount, infusePort, automaticUpdateCheck
+        case mountPath, profile, autoCleanup, cleanupDelaySeconds, openFinderAfterMount, infusePort, automaticUpdateCheck, allowPlayerSaveShare
     }
 
     public init(from decoder: Decoder) throws {
@@ -137,7 +141,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
             cleanupDelaySeconds: value(.cleanupDelaySeconds, defaults.cleanupDelaySeconds),
             openFinderAfterMount: value(.openFinderAfterMount, defaults.openFinderAfterMount),
             infusePort: value(.infusePort, defaults.infusePort),
-            automaticUpdateCheck: value(.automaticUpdateCheck, defaults.automaticUpdateCheck)
+            automaticUpdateCheck: value(.automaticUpdateCheck, defaults.automaticUpdateCheck),
+            allowPlayerSaveShare: value(.allowPlayerSaveShare, defaults.allowPlayerSaveShare)
         )
     }
 }

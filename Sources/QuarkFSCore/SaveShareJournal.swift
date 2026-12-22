@@ -63,6 +63,15 @@ package final class SaveShareJournal: @unchecked Sendable {
         checkDamagedFiles()
     }
 
+    package var pause: SaveShareEntry.Pause? {
+        lock.withLock {
+            if refusesForThisRun { return .untilRestart }
+            let time = now()
+            guard let end = refusesUntil, end > time else { return nil }
+            return .until(wall().addingTimeInterval(time.duration(to: end) / .seconds(1)))
+        }
+    }
+
     // MARK: Requests
 
     package func earlier(_ ticket: SaveShareWriteTicket) throws -> Earlier {

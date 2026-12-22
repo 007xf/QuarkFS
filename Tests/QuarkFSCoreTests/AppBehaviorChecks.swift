@@ -258,6 +258,11 @@ struct AppBehaviorChecks {
             } catch { FileHandle.standardError.write(Data("FAIL: \(error.localizedDescription)\n".utf8)); exit(1) }
             if !mode.isEmpty { return }
         }
+        if mode.isEmpty || mode.elementsEqual(["--save-share-only"]) {
+            do { try await checkSaveShare() }
+            catch { FileHandle.standardError.write(Data("FAIL: \(error.localizedDescription)\n".utf8)); exit(1) }
+            if !mode.isEmpty { return }
+        }
         if mode.elementsEqual(["--login-only"]) {
             do {
                 try await checkLoginDuringOtherWork(root: root, suite: suite)
