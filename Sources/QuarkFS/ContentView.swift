@@ -29,6 +29,7 @@ struct ContentView: View {
     @State private var showMountSettings = false
     @State private var showBridgeSettings = false
     @State private var activityQuery = ""
+    @State private var confirmClearSaveRecords = false
     @FocusState private var searching: Bool
 
     init(model: AppModel, initialPage: Page = .overview) {
@@ -159,7 +160,7 @@ struct ContentView: View {
             Text(page.rawValue).font(.system(size: 23, weight: .bold))
                 .accessibilityAddTraits(.isHeader)
             if page == .overview {
-                Label("只读", systemImage: "lock").font(.callout).foregroundStyle(.secondary)
+                Label(model.settings.allowPlayerSaveShare ? "只读 · 允许转存" : "只读", systemImage: "lock").font(.callout).foregroundStyle(.secondary)
             }
             Spacer(minLength: 4)
             if model.isBusy || model.isChecking {
@@ -452,6 +453,8 @@ struct ContentView: View {
             }
             .padding(17).panelSurface()
 
+            saveShareCard
+
             VStack(alignment: .leading, spacing: 18) {
                 checkRow(
                     title: "QuarkFS 引擎", detail: engineDetail,
@@ -472,6 +475,64 @@ struct ContentView: View {
             }
             .padding(17).panelSurface()
             Button("返回连接概览") { page = .overview }.buttonStyle(.link)
+        }
+    }
+
+    private var saveShareCard: some View {
+        VStack(alignment: .leading, spacing: 13) {
+            HStack(spacing: 12) {
+                Text("播放器转存").font(.headline)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 4)
+                saveShareState
+            }
+            Toggle("允许本机播放器把夸克分享存到我的网盘", isOn: $model.settings.allowPlayerSaveShare)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if let notice = model.saveShareStatus.notice {
+                HStack(spacing: 12) {
+                    inlineNotice(notice)
+                    if model.saveShareStatus.canRetry {
+                        Spacer(minLength: 0)
+                        Button("重试") { Task { await model.retrySaveShare() } }
+                            .accessibilityLabel("重试播放器转存")
+                    }
+                }
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text("只能保存分享和新建文件夹，不会删除、移动或改名你的文件。开启时，macOS 可能会询问是否允许读取钥匙串。")
+                Text("以你的身份在这台 Mac 上运行的其他程序也能使用这个入口，而且不一定会先问你，不用时请关闭。")
+            }
+            .font(.caption).foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            Divider()
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("保存记录")
+                    Text("记录时间、文件数量和结果，不含链接、提取码和文件名。关闭开关或退出登录后仍会保留。")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 4)
+                Button("清除保存记录…") { confirmClearSaveRecords = true }
+            }
+        }
+        .padding(17).panelSurface()
+        .alert("要清除保存记录吗？", isPresented: $confirmClearSaveRecords) {
+            Button("清除", role: .destructive) { model.clearSaveRecords() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("清除后不能恢复。网盘里的文件不受影响。")
+        }
+    }
+
+    @ViewBuilder
+    private var saveShareState: some View {
+        switch model.saveShareStatus {
+        case .off: EmptyView()
+        case .on: StateLabel(title: "已开启", symbol: "checkmark.circle.fill", color: .green)
+        case .paused: StateLabel(title: "已暂停", symbol: "pause.circle", color: .orange)
+        case .failed, .unreadableCredential:
+            StateLabel(title: "未能开启", symbol: "exclamationmark.triangle", color: .orange)
         }
     }
 

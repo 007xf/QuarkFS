@@ -208,10 +208,46 @@ struct RenderUpdateSnapshots {
         // 9. Menu-bar glyph sheets (4 states: 10x enlargement, true-size 1x and 2x on light & dark bars).
         try renderGlyphSheets(outputDir: outputDir)
 
+        // 10. Save-share card in every state, and the header mark on the overview.
+        let saveShareTransport = SnapshotTransport(mode: .offline)
+        try await withModel(root: root, name: "save-share", clockDate: fixedDate, transport: saveShareTransport, initialAutoCheck: false) { model in
+            try renderSaveShareSnapshots(model: model, outputDir: outputDir)
+        }
+
         guard UpdateChecker.liveTransportConstructionCount == 0 && UpdateChecker.liveTransportCallCount == 0 else {
             throw NSError(domain: "Snapshots", code: 3, userInfo: [NSLocalizedDescriptionKey: "live transport was used during snapshot rendering"])
         }
-        print("PASS: rendered 20 update UI snapshots + 2 menu-bar glyph sheets to \(outputDir.path)")
+        print("PASS: rendered 20 update UI snapshots + 18 save-share snapshots + 2 menu-bar glyph sheets to \(outputDir.path)")
+    }
+
+    @MainActor
+    private static func renderSaveShareSnapshots(model: AppModel, outputDir: URL) throws {
+        // Tomorrow by the real clock, so the notice reads the same on any day.
+        let calendar = Calendar.current
+        guard let tomorrow = calendar.date(byAdding: .day, value: 1, to: Date()),
+              let resume = calendar.date(bySettingHour: 14, minute: 5, second: 0, of: tomorrow) else {
+            throw NSError(domain: "Snapshots", code: 40, userInfo: [NSLocalizedDescriptionKey: "no resume time"])
+        }
+        let compact = NSSize(width: 700, height: 480)
+        let shots: [(String, SaveShareStatus, ContentView.Page, NSSize)] = [
+            ("09-save-share-off", .off, .components, windowSize),
+            ("10-save-share-on", .on, .components, windowSize),
+            ("11-save-share-paused-until", .paused(.until(resume)), .components, windowSize),
+            ("12-save-share-paused-restart", .paused(.untilRestart), .components, windowSize),
+            ("13-save-share-failed-retry", .failed(isPathTooLong: false), .components, windowSize),
+            ("14-save-share-path-too-long", .failed(isPathTooLong: true), .components, windowSize),
+            ("15-save-share-unreadable", .unreadableCredential, .components, windowSize),
+            ("16-save-share-on-compact", .on, .components, compact),
+            ("17-save-share-overview-mark", .on, .overview, windowSize)
+        ]
+        for (name, status, page, size) in shots {
+            model.showSaveShareFixture(status)
+            for (dark, suffix) in [(false, "light"), (true, "dark")] {
+                try renderSnapshot(model: model, dark: dark, showUpdates: false,
+                                   destination: outputDir.appendingPathComponent("\(name)-\(suffix).png"),
+                                   page: page, windowSize: size)
+            }
+        }
     }
 
     @MainActor

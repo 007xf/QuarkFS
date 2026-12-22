@@ -1879,5 +1879,11 @@ extension AppModel {
         self.logs = logs
         readIssue = nil
     }
+
+    /// Shows a save-share state without opening the entry.
+    func showSaveShareFixture(_ status: SaveShareStatus) {
+        settings.allowPlayerSaveShare = status != .off
+        saveShareStatus = status
+    }
 }
 #endif
