@@ -6,11 +6,14 @@ import json
 import os
 import pathlib
 import secrets
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
+import xml.etree.ElementTree as ET
 
 engine = str(pathlib.Path(sys.argv[1]).resolve())
 # Mirrors RuntimeConfiguration.quarkClientUserAgent and the runtime config format.
@@ -46,6 +49,89 @@ def stop(process):
             process.wait(timeout=2)
 
 
+BLOCK = 1024 * 1024
+BLOCKS = 512
+TREE = ("", "电影", "电影/时轨之门", "剧集")
+LARGE = "电影/时轨之门/星环战记"
+MARK1, MARK2 = "晴空物语", "雾港的回声"
+
+
+def dav_path(name):
+    return "/" + urllib.parse.quote(name, safe="/")
+
+
+def listed(port, directory):
+    path = dav_path(directory).rstrip("/") + "/"
+    status, body = request(port, "PROPFIND", path=path, headers=dict(AUTH, Depth="1"))
+    assert status == 207, ("PROPFIND", status)
+    return {urllib.parse.unquote(urllib.parse.urlsplit(node.text).path).rstrip("/").rsplit("/", 1)[-1]
+            for node in ET.fromstring(body).findall(".//{DAV:}href") if node.text}
+
+
+def prepare_tree(source):
+    for directory in TREE:
+        (source / directory).mkdir(parents=True, exist_ok=True)
+    # Only an eight-byte counter per MiB is materialized; holes read back as zero.
+    with (source / LARGE).open("wb") as f:
+        f.truncate(BLOCKS * BLOCK)
+        for index in range(BLOCKS):
+            f.seek(index * BLOCK)
+            f.write(index.to_bytes(8, "big"))
+
+
+def all_visible(port, marker, directories):
+    end = time.monotonic() + 2
+    while True:
+        missing = [d for d in directories if marker not in listed(port, d)]
+        if not missing:
+            return
+        assert time.monotonic() < end, ("did not refresh", missing)
+        time.sleep(.02)
+
+
+def verify_refresh(port, process, source):
+    started = time.monotonic()
+    for d in TREE:
+        old = listed(port, d)
+        assert MARK1 not in old and MARK2 not in old
+    for d in TREE:
+        (source / d / MARK1).touch()
+    assert all(MARK1 not in listed(port, d) for d in TREE), "expected unrefreshed directory snapshots"
+    process.send_signal(signal.SIGHUP)
+    all_visible(port, MARK1, TREE)
+    assert process.poll() is None, "ready engine died after first SIGHUP"
+
+    zero_tail = bytes(BLOCK - 8)
+    def check_block(response, index):
+        data = response.read(BLOCK)
+        assert len(data) == BLOCK and data[:8] == index.to_bytes(8, "big") and data.startswith(zero_tail, 8), (
+            "sequential content mismatch", index)
+
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+    try:
+        connection.request("GET", dav_path(LARGE), headers=AUTH)
+        with connection.getresponse() as response:
+            assert response.status == 200 and int(response.getheader("Content-Length")) == BLOCK * BLOCKS
+            check_block(response, 0)
+            # Holding the reader here leaves more outstanding than the maximum read-ahead.
+            for d in TREE:
+                (source / d / MARK2).touch()
+            process.send_signal(signal.SIGHUP)
+            all_visible(port, MARK2, ["剧集"])
+            assert all(MARK2 not in listed(port, d) for d in TREE[:-1]), "open file did not retain ancestor snapshots"
+            for index in range(1, BLOCKS):
+                check_block(response, index)
+            assert response.read(1) == b"", "unexpected extra data"
+    finally:
+        connection.close()
+
+    time.sleep(.1)
+    process.send_signal(signal.SIGHUP)
+    all_visible(port, MARK2, TREE)
+    assert process.poll() is None, "ready engine died after second SIGHUP"
+    return time.monotonic() - started
+
+
 with tempfile.TemporaryDirectory(prefix="QuarkFS-Engine-") as folder:
     root = pathlib.Path(folder)
     # The engine must read the runtime config, including the user agent with
@@ -64,6 +150,8 @@ with tempfile.TemporaryDirectory(prefix="QuarkFS-Engine-") as folder:
     source.mkdir()
     content = bytes(range(256)) * 4096
     (source / "sample.bin").write_bytes(content)
+    prepare_tree(source)
+    refresh_time = 0.0
     # Check that the engine accepts the WebDAV flags for each profile with
     # auto-cleanup disabled. The Swift smoke tests check the actual plans.
     for profile, buf, ahead, streams, limit, max_age in [
@@ -71,9 +159,13 @@ with tempfile.TemporaryDirectory(prefix="QuarkFS-Engine-") as folder:
         ("balanced", "32M", "128M", "4", "5G", "24h"),
         ("performance", "32M", "256M", "4", "20G", "24h"),
     ]:
+        for directory in TREE:
+            for marker in (MARK1, MARK2):
+                (source / directory / marker).unlink(missing_ok=True)
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             port = probe.getsockname()[1]
+            assert port != 8686, "reserved real-service port"
         log_file = root / f"WebDAV-{profile}.log"
         args = [engine, "serve", "webdav", str(source), "--config", "/dev/null",
                 "--addr", f"127.0.0.1:{port}", "--read-only", "--vfs-cache-mode", "full",
@@ -109,9 +201,13 @@ with tempfile.TemporaryDirectory(prefix="QuarkFS-Engine-") as folder:
             assert request(port, "DELETE", "/sample.bin", headers=AUTH)[0] >= 400, "DELETE must be rejected"
             assert (source / "sample.bin").read_bytes() == content
             assert not (source / "new.bin").exists()
+            refresh_time += verify_refresh(port, process, source)
+            print(f"PASS: three authenticated SIGHUP/cache checks ({profile})", flush=True)
             print(f"PASS: real WebDAV authentication, listing, byte range, read-only protection and log options ({profile})", flush=True)
         finally:
             stop(process)
+
+    print(f"INFO: added refresh checks {refresh_time:.3f}s over all three profiles", flush=True)
 
     if "--mount" in sys.argv:
         mount = root / "Mount"

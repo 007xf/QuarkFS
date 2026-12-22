@@ -1,0 +1,95 @@
+import CryptoKit
+import Foundation
+import Security
+
+struct SaveShareStatusData: Sendable {
+    let signedIn: Bool
+    var unavailable = false
+    var account: String?
+    var quota: SaveShareQuota?
+}
+/// What one request works with: the cookie and the generation it belongs to,
+/// taken together. Never log or print it.
+struct SaveShareSnapshot: Sendable {
+    let generation: UInt64
+    let cookie: String?
+    let account: String?
+    let cached: (ContinuousClock.Instant, SaveShareStatusData)?
+}
+
+public final class SaveShareCookieHolder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cookie: String?
+    private var generation: UInt64 = 0
+    private var account: String?
+    private var status: (ContinuousClock.Instant, SaveShareStatusData)?
+    public init() {}
+    public func install(_ cookie: String) { reset(cookie.isEmpty ? nil : cookie) }
+    public func clear() { reset(nil) }
+    private func reset(_ value: String?) {
+        lock.lock(); defer { lock.unlock() }
+        cookie = value; generation &+= 1; account = nil; status = nil
+    }
+    func snapshot() -> SaveShareSnapshot {
+        lock.lock(); defer { lock.unlock() }
+        return .init(generation: generation, cookie: cookie, account: account, cached: status)
+    }
+    func current<T>(_ g: UInt64, _ f: () throws -> T) throws -> T {
+        lock.lock(); defer { lock.unlock() }
+        guard generation == g else { throw GenerationChanged() }
+        return try f()
+    }
+    struct GenerationChanged: Error {}
+    func store(account id: String, generation g: UInt64) throws {
+        try current(g) { account = id }
+    }
+    func store(status s: SaveShareStatusData, at time: ContinuousClock.Instant, generation g: UInt64) throws {
+        try current(g) { status = (time, s) }
+    }
+    func merge(_ headers: [String], generation g: UInt64) {
+        try? current(g) {
+            guard let current = cookie else { return }
+            cookie = Self.merging(current, headers: headers)
+        }
+    }
+
+    public static func merging(_ input: String, headers: [String], now: Date = Date()) -> String {
+        SaveShareCookieMerge.merge(input, headers: headers, now: now)
+    }
+}
+
+enum SaveShareAccount {
+    private struct Record: Codable { let schemaVersion: Int; let secret: String }
+    private static func base64url(_ bytes: Data) -> String {
+        bytes.base64EncodedString().replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+    }
+    private static func key(at url: URL) throws -> Data {
+        func existing() throws -> Data? {
+            let data: Data?
+            do { data = try PrivateStateFile.read(url) }
+            catch let error as POSIXError where error.code == .EFBIG { return nil }
+            guard let raw = data, let obj = SaveShareJSONReader.parse(raw)?.object,
+                  obj["schemaVersion"]?.int64 == 1, let secret = obj["secret"]?.string, secret.utf8.count == 43 else { return nil }
+            let b64 = secret.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")+"="
+            guard let bytes = Data(base64Encoded: b64), bytes.count == 32, base64url(bytes) == secret else { return nil }
+            return bytes
+        }
+        if let found = try existing() { return found }
+        return try PrivateStateFile.withRepairLock(for: url) {
+            if let found = try existing() { return found }
+            var bytes = [UInt8](repeating: 0, count: 32)
+            guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else { throw SaveShareFailure(.unknownCause, reason: .identityUnavailable) }
+            let data = Data(bytes)
+            let record = Record(schemaVersion: 1, secret: base64url(data))
+            try PrivateStateFile.publish(JSONEncoder().encode(record), to: url)
+            return data
+        }
+    }
+    static func derive(_ raw: String, at url: URL) throws -> String {
+        let secret = try key(at: url)
+        let sub = HMAC<SHA256>.authenticationCode(for: Data("account-id".utf8), using: SymmetricKey(data: secret))
+        let mac = HMAC<SHA256>.authenticationCode(for: Data(raw.utf8), using: SymmetricKey(data: Data(sub)))
+        return "acct_" + mac.prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+}
