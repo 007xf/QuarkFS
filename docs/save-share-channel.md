@@ -1,6 +1,6 @@
 # QuarkFS Save-Share Local Channel Contract
 
-**Status:** version 1, not implemented; the provider's answers were measured on 2026-12-22 with the requests of its web page (`pan.quark.cn`), not with those of QuarkFS; what was not measured is listed in [ADR 0006 Section 11](decisions/0006-save-share-entry.md#11-not-verified).  
+**Status:** version 1, implemented behind a switch that is off by default, not released yet; the provider's answers were measured on 2026-12-22 with the requests of its web page (`pan.quark.cn`), not with those of QuarkFS; what was not measured is listed in [ADR 0006 Section 11](decisions/0006-save-share-entry.md#11-not-verified).  
 **Normative scope:** This document is normative for all wire values (frame sizes, timeouts, limits, field names, path rules, and error kinds). Policy background and rejected alternatives live in [ADR 0006](decisions/0006-save-share-entry.md). Throughout this contract and ADR 0006, **Owner decision** marks a rule decided by the owner (changeable only by the owner), and **Engineering default** marks a rule chosen by the maintainers of the implementation and reported to the owner (changeable later by an ordinary documentation change).
 
 All paths below live under the current user's QuarkFS private support directory (`0700`):
