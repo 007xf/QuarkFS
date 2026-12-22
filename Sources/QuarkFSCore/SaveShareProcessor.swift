@@ -43,7 +43,7 @@ public final class SaveShareSession: @unchecked Sendable {
 }
 
 private enum SaveShareOp: Sendable {
-    case status, list(String, String?, Int, Int)
+    case status, list(String, String?, Int, Int), inspect(SaveShareInspectRequest)
     var isStatus: Bool { if case .status = self { return true }; return false }
 }
 
@@ -118,13 +118,16 @@ public final class SaveShareProcessor: @unchecked Sendable {
         guard protocolVersion == 1 else { return SaveShareWire.error(.versionNotSupported, requestId: id) }
         if let kind = session.auth(obj["token"]?.string) { return SaveShareWire.error(kind, requestId: id) }
         guard let name = obj["op"]?.string else { return invalid(id,.op) }
-        let isStatus = name.utf8.elementsEqual("status".utf8)
-        guard isStatus || name.utf8.elementsEqual("list_folders".utf8) else { return invalid(id,.op) }
+        let isStatus = name.utf8.elementsEqual("status".utf8), isInspect = name.utf8.elementsEqual("inspect_share".utf8)
+        guard isStatus || isInspect || name.utf8.elementsEqual("list_folders".utf8) else { return invalid(id,.op) }
         if obj["params"] != nil, obj["params"]?.object == nil { return invalid(id,.params) }
         let params = obj["params"]?.object ?? SaveShareJSONObject()
         let op: SaveShareOp
         if isStatus { op = .status }
-        else {
+        else if isInspect {
+            do { op = .inspect(try SaveShareInspectRequest(params)) }
+            catch { return invalid(id, (error as? SaveShareInvalidField)?.field) }
+        } else {
             let parent = params["parentFolderId"]?.string ?? "0"
             if params["parentFolderId"] != nil, params["parentFolderId"]?.string == nil || !SaveShareWire.identifier(parent) {
                 return invalid(id,.parentFolderId)
@@ -146,7 +149,7 @@ public final class SaveShareProcessor: @unchecked Sendable {
         guard session.watch(watcher, { race.finish(stopped) }) else { return stopped }
         defer { session.unwatch(watcher) }
         let snapshot = holder.snapshot()
-        let budget = op.isStatus ? limits.statusTimeout : limits.listTimeout
+        let budget = op.isStatus ? limits.statusTimeout : isInspect ? limits.inspectTimeout : limits.listTimeout
         return await withTaskCancellationHandler {
             await withCheckedContinuation { receive in
                 race.start(receive)
@@ -214,6 +217,11 @@ public final class SaveShareProcessor: @unchecked Sendable {
             try session.active { try holder.store(account: account,generation: g) }
             return account
         }
+        func identity(_ cookie: String, expected: String?) async throws -> String {
+            let account = try await identity(cookie)
+            if let expected, !expected.utf8.elementsEqual(account.utf8) { throw SaveShareFailure(.accountMismatch) }
+            return account
+        }
         func cache(_ s: SaveShareStatusData) throws -> Data {
             try Task.checkCancellation()
             try session.active { try holder.store(status:s, at:now(), generation:g) }
@@ -242,11 +250,27 @@ public final class SaveShareProcessor: @unchecked Sendable {
                 let account = try await identity(cookie)
                 return try cache(.init(signedIn:true,account:account,quota:quota))
             case let .list(parent,expected,page,size):
-                let account = try await identity(cookie)
-                if let expected, !expected.utf8.elementsEqual(account.utf8) { throw SaveShareFailure(.accountMismatch) }
+                let account = try await identity(cookie, expected: expected)
                 try beforeCall()
                 let folders = try await provider.folders(parent:parent,page:page,size:size,account:account,cookie:cookie,limit:limits.maxProviderBytes,receive:receive)
                 let result = SaveShareWire.success(folders,requestId:id,limit:limits.maxResponseBytes)
+                return try current { result }
+            case let .inspect(request):
+                let account = try await identity(cookie, expected: request.expectedAccountId)
+                try beforeCall()
+                let grant = try await provider.grant(share: request.shareId, passcode: request.passcode, cookie: cookie,
+                                                     limit: limits.maxProviderBytes, receive: receive)
+                let tree = try await SaveShareWalk.run(root: "0", limits: limits) { folder, page in
+                    try beforeCall()
+                    return try await provider.listing(share: request.shareId, token: grant.token, folder: folder, page: page, cookie: cookie,
+                                                      limit: limits.maxProviderBytes, receive: receive)
+                }
+                // Last, so that the free space is as recent as possible; that of `status` may be older.
+                try beforeCall()
+                let quota = try await provider.quota(cookie: cookie, limit: limits.maxProviderBytes, receive: receive)
+                let inspection = SaveShareInspection(accountId: account, shareId: request.shareId, title: grant.title, tree: tree,
+                                                     freeBytes: max(0, quota.total - quota.used), limits: limits)
+                let result = SaveShareWire.success(inspection, requestId: id, limit: limits.maxResponseBytes)
                 return try current { result }
             }
         } catch {

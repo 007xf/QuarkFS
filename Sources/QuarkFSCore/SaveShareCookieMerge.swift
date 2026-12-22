@@ -2,6 +2,9 @@ import Foundation
 
 /// Only the in-memory, flat Cookie header is merged. Work in bytes: cookie
 /// names are case-sensitive HTTP tokens and values are not Unicode text.
+/// Deliberate limits to engine parity: a numeric local zone abbreviation (e.g. +08)
+/// is treated as a label, stored names are trimmed of ASCII whitespace only, and a
+/// combined-header fragment not starting with name= remains with the previous cookie.
 enum SaveShareCookieMerge {
     private typealias Bytes = ArraySlice<UInt8>
     private static func whitespace(_ c: UInt8) -> Bool { c == 32 || c == 9 || c == 13 || c == 10 }
@@ -49,8 +52,8 @@ enum SaveShareCookieMerge {
     private static func expiration(_ val: Bytes) -> Date? {
         // DateFormatter accepts missing spaces and truncated years even with
         // isLenient=false. Match the two layouts before interpreting fields.
-        // Space runs, one-digit hours, fractional seconds, three-digit GMT offsets
-        // and pre-1582 dates may differ from the engine on noncanonical input.
+        // Space runs, one-digit hours, fractional seconds and pre-1582 dates
+        // may differ from the engine on noncanonical input.
         guard val.count >= 29 else { return nil }
         let v = Array(val)
         guard v[3] == 44, v[4] == 32, v[7] == v[11], v[7] == 32 || v[7] == 45,
@@ -66,30 +69,23 @@ enum SaveShareCookieMerge {
               let min = number(20..<22), let s = number(23..<25),
               (1...31).contains(d), y > 0, h < 24, min < 60, s < 60 else { return nil }
         let zone = v[26...]
-        let off: Int
         let numericName = zone.first == 43 || zone.first == 45
-        if numericName {
-            // Go treats a signed number in the MST layout as a zone name, not an offset.
+        let gmtName = zone.starts(with: "GMT".utf8) && zone.count > 3
+        if numericName || gmtName {
+            // The signed hours are a zone name, not an adjustment to the instant.
+            let signed = gmtName ? zone.dropFirst(3) : zone
+            guard signed.count >= 2, signed.first == 43 || signed.first == 45 else { return nil }
             var hours = 0
-            for digit in zone.dropFirst() {
+            for digit in signed.dropFirst() {
                 guard (48...57).contains(digit) else { return nil }
                 hours = hours * 10 + Int(digit - 48)
                 guard hours <= 23 else { return nil }
             }
-            off = 0
-        } else if zone.starts(with: "GMT".utf8), zone.count > 3 {
-            let rest = zone.dropFirst(3)
-            guard let sign = rest.first, sign == 43 || sign == 45, (2...3).contains(rest.count),
-                  rest.dropFirst().allSatisfy({ (48...57).contains($0) }),
-                  let hours = Int(String(decoding: rest.dropFirst(), as: UTF8.self)), hours <= 23 else { return nil }
-            off = (sign == 45 ? -1 : 1) * hours * 3600
         } else {
+            if zone.starts(with: "UTC".utf8), !zone.elementsEqual("UTC".utf8) { return nil }
             let upper = zone.allSatisfy { (65...90).contains($0) }
             guard (upper && (zone.count == 3 || ((4...5).contains(zone.count) && zone.last == 84))) ||
                     zone.elementsEqual("WITA".utf8) || zone.elementsEqual("ChST".utf8) || zone.elementsEqual("MeST".utf8) else { return nil }
-            // As in Go, an unrecognised abbreviation has a zero offset. For
-            // the machine's own abbreviation use only its offset on this date.
-            off = 0
         }
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(secondsFromGMT: 0)!
@@ -98,10 +94,11 @@ enum SaveShareCookieMerge {
         let actual = calendar.dateComponents([.year,.month,.day,.hour,.minute,.second], from: date)
         guard actual.year == y, actual.month == m+1, actual.day == d, actual.hour == h,
               actual.minute == min, actual.second == s else { return nil }
-        if !numericName, off == 0, let abbreviation = TimeZone.current.abbreviation(for:date), zone.elementsEqual(abbreviation.utf8) {
+        // Only a plain abbreviation of the machine's own zone uses its local offset.
+        if !numericName, !gmtName, let abbreviation = TimeZone.current.abbreviation(for:date), zone.elementsEqual(abbreviation.utf8) {
             return date.addingTimeInterval(TimeInterval(-TimeZone.current.secondsFromGMT(for:date)))
         }
-        return date.addingTimeInterval(TimeInterval(-off))
+        return date
     }
 
     static func merge(_ input: String, headers: [String], now: Date) -> String {

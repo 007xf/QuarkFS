@@ -2,10 +2,16 @@ import Foundation
 
 /// The provider reads of this entry (ADR 0006, section 2). The list is closed:
 /// neither a request nor a provider answer can supply an address or a query name.
+/// The two `share` reads are known from the code of other clients only. Their
+/// addresses, names and page size are not verified against the provider.
 enum SaveShareEndpoint: Sendable, Equatable {
     case member
     case accountInfo
     case list(parent: String, page: Int, size: Int)
+    case shareToken(id: String, passcode: String)
+    case shareDetail(id: String, token: String, parent: String, page: Int)
+
+    static let sharePageSize = 50
 
     var url: URL? {
         var parts = URLComponents()
@@ -24,6 +30,14 @@ enum SaveShareEndpoint: Sendable, Equatable {
             query = [("_fetch_sub_dirs", "0"), ("_fetch_total", "1"), ("_page", String(page)), ("_size", String(size)),
                      ("_sort", "file_type:asc,updated_at:desc"), ("fetch_all_file", "1"), ("fetch_risk_file_name", "1"),
                      ("fr", "pc"), ("pdir_fid", parent), ("pr", "ucpro"), ("uc_param_str", "")]
+        case .shareToken:
+            (parts.host, parts.path) = ("drive-pc.quark.cn", "/1/clouddrive/share/sharepage/token")
+            query = [("fr", "pc"), ("pr", "ucpro"), ("uc_param_str", "")]
+        case let .shareDetail(id, token, parent, page):
+            (parts.host, parts.path) = ("drive-pc.quark.cn", "/1/clouddrive/share/sharepage/detail")
+            query = [("_fetch_banner", "0"), ("_fetch_share", "0"), ("_fetch_total", "1"), ("_page", String(page)),
+                     ("_size", String(Self.sharePageSize)), ("_sort", "file_type:asc,updated_at:desc"), ("fr", "pc"),
+                     ("pdir_fid", parent), ("pr", "ucpro"), ("pwd_id", id), ("stoken", token), ("uc_param_str", "")]
         }
         // `queryItems` would leave "+", ":" and "," as they are; the engine
         // escapes them, and a server may read "+" as a space.
@@ -31,6 +45,11 @@ enum SaveShareEndpoint: Sendable, Equatable {
             URLQueryItem(name: $0.0, value: $0.1.addingPercentEncoding(withAllowedCharacters: Self.unreserved))
         }
         return parts.url
+    }
+    /// Asking for a share token is a POST that changes nothing in the drive.
+    func body() throws -> Data? {
+        guard case let .shareToken(id, passcode) = self else { return nil }
+        return try JSONEncoder().encode(["pwd_id": id, "passcode": passcode])
     }
     private static let unreserved = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
 }
@@ -44,6 +63,11 @@ struct SaveShareHTTPAnswer: Sendable {
 
 /// Sends one allow-listed read and returns its answer. Nothing that Foundation
 /// or the provider says about a failure leaves this type.
+///
+/// Two repetitions happen inside the system and cannot be seen here: a GET whose
+/// connection closes without an answer, and any request, also the POST, whose
+/// HTTP/2 stream the server refuses unprocessed. They do no harm to a read. A
+/// request that writes must not go through this type without an answer to them.
 final class SaveShareTransport: Sendable {
     private let session: URLSession
 
@@ -52,7 +76,7 @@ final class SaveShareTransport: Sendable {
     }
     deinit { session.invalidateAndCancel() }
 
-    func get(_ endpoint: SaveShareEndpoint, cookie: String, limit: Int) async throws -> SaveShareHTTPAnswer {
+    func send(_ endpoint: SaveShareEndpoint, cookie: String, limit: Int) async throws -> SaveShareHTTPAnswer {
         // Foundation cuts a header value at the first character outside ASCII
         // and drops one with a line break: the request would go out with a
         // damaged sign-in, or with none.
@@ -67,6 +91,11 @@ final class SaveShareTransport: Sendable {
         request.setValue("https://pan.quark.cn", forHTTPHeaderField: "Origin")
         request.setValue("https://pan.quark.cn/", forHTTPHeaderField: "Referer")
         request.setValue(cookie, forHTTPHeaderField: "Cookie")
+        if let body = try endpoint.body() {
+            request.httpMethod = "POST"
+            request.httpBody = body
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
 
         let task = session.dataTask(with: request), exchange = SaveShareExchange(task, limit: limit)
         task.delegate = exchange

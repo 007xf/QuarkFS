@@ -1,7 +1,7 @@
 import Foundation
 import QuarkFSCore
 
-private struct ProviderCheck: Error, CustomStringConvertible {
+struct ProviderCheck: Error, CustomStringConvertible {
     let description: String
     init(_ description: String) { self.description = description }
 }
@@ -20,6 +20,15 @@ private let accountBody = #"{"success":true,"code":"OK","msg":"","data":{"user_i
 private func listBody(_ folder: String = "f_1") -> String {
     #"{"code":0,"status":200,"data":{"list":[{"fid":"\#(folder)","dir":true,"file_name":"电影"}]}}"#
 }
+/// Not only characters that a query leaves as they are, and none that may come
+/// back in another case or Unicode form.
+private let shareID = "Share_0-1", passcode = #"A+1"\/&=密e\#u{301}"#, shareToken = "To+k/e=n&x=1%2B;密e\u{301}"
+private let shareRequest = ["shareUrl": "https://pan.quark.cn/s/" + shareID, "passcode": passcode]
+private let tokenBody = #"{"code":0,"status":200,"data":{"stoken":"\#(shareToken)","title":"星环战记"}}"#
+private let shareBody = #"{"code":0,"status":200,"data":{"list":[{"fid":"s_1","dir":false,"file_name":"星环战记.mkv","size":10}]},"metadata":{"_total":1}}"#
+private let tokenCall = SaveShareEndpoint.shareToken(id: shareID, passcode: passcode)
+private let detailCall = SaveShareEndpoint.shareDetail(id: shareID, token: shareToken, parent: "0", page: 1)
+
 private func json(_ text: String, _ status: Int = 200, setCookie: [String] = []) -> SaveShareFixtureResponse {
     .init(status: status, body: Data(text.utf8), setCookie: setCookie)
 }
@@ -28,20 +37,22 @@ private func json(_ text: String, _ status: Int = 200, setCookie: [String] = [])
     case .member: json(memberBody)
     case .accountInfo: json(accountBody)
     case let .list(parent, _, _): json(listBody("in_" + parent))
+    case .shareToken: json(tokenBody)
+    case .shareDetail: json(shareBody)
     }
 }
 
 /// The real chain from a request payload down to `URLSession`; only the
 /// `URLProtocol` below it is a fixture.
-private final class ProviderRig {
+final class ProviderRig {
     struct Reply { let ok: Bool, result: [String: Any], error: [String: Any] }
     static let token = String(repeating: "T", count: 43), cookie = "session=first; other=kept"
     let holder = SaveShareCookieHolder(), session = SaveShareSession(token: token)
-    let stub: SaveShareStub, processor: SaveShareProcessor
+    let stub: SaveShareStub, processor: SaveShareProcessor, directory: URL
 
     init(_ base: URL, limits adjust: (inout SaveShareLimits) -> Void = { _ in }, now: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
          _ answer: @escaping SaveShareStub.Answer) throws {
-        let directory = base.appendingPathComponent(UUID().uuidString)
+        directory = base.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         var limits = SaveShareLimits()
         limits.statusCache = 0
@@ -61,7 +72,7 @@ private final class ProviderRig {
         return Reply(ok: ok, result: reply["result"] as? [String: Any] ?? [:], error: reply["error"] as? [String: Any] ?? [:])
     }
 }
-private extension ProviderRig.Reply {
+extension ProviderRig.Reply {
     /// The whole error object, so that nothing else can slip into it.
     func fails(_ kind: String, _ rest: [String: Any] = [:]) -> Bool {
         !ok && NSDictionary(dictionary: error) == NSDictionary(dictionary: rest.merging(["kind": kind]) { $1 })
@@ -76,6 +87,71 @@ private func checkRequests(_ base: URL) async throws {
     try expect((list.result["folders"] as? [[String: Any]])?.first?["folderId"] as? String == "in_f_2", "list_folders is answered from the provider")
     try expect(rig.stub.endpoints == [.member, .accountInfo, .list(parent: "f_2", page: 3, size: 7)], "exactly the three allowed reads were sent")
     try expect(rig.stub.cookies == [String](repeating: ProviderRig.cookie, count: 3), "each request carries the installed cookie unchanged")
+}
+
+private func checkShareRequests(_ base: URL) async throws {
+    let rig = try ProviderRig(base, healthy)
+    let share = try await rig.call("inspect_share", shareRequest)
+    try expect(share.ok && share.result["shareId"] as? String == shareID, "inspect_share is answered from the provider")
+    try expect(rig.stub.endpoints == [.accountInfo, tokenCall, detailCall, .member], "exactly the allowed reads were sent, passcode and token unchanged")
+    try expect(rig.stub.cookies == [String](repeating: ProviderRig.cookie, count: 4), "each share request carries the installed cookie unchanged")
+    let open = try ProviderRig(base, healthy)
+    _ = try await open.call("inspect_share", ["shareUrl": "https://pan.quark.cn/s/" + shareID])
+    try expect(open.stub.endpoints.dropFirst().first == .shareToken(id: shareID, passcode: ""), "a share without a passcode sends an empty one")
+
+    let rotating = try ProviderRig(base) { endpoint in
+        var response = healthy(endpoint)
+        if endpoint == tokenCall { response.setCookie = ["session=second"] }
+        if endpoint == detailCall { response.setCookie = ["listed=1"] }
+        if endpoint == .member { response.setCookie = ["closed=1"] }
+        return response
+    }
+    _ = try await rotating.call("inspect_share", shareRequest); _ = try await rotating.call("list_folders")
+    try expect(rotating.stub.cookies == [String](repeating: ProviderRig.cookie, count: 4) + ["session=second; other=kept; listed=1; closed=1"],
+               "each answer of an inspection rotates the cookie, for the next request")
+}
+
+/// The only request with a body: it goes out once, whatever the answer is.
+private func checkShareTokenOnce(_ base: URL) async throws {
+    let once: [SaveShareEndpoint] = [.accountInfo, tokenCall]
+    // 307 and 308 ask the client to repeat the request with its body.
+    for code in [301, 302, 303, 307, 308] {
+        for target in ["https://drive-pc.quark.cn/1/clouddrive/share/sharepage/token?pr=ucpro&fr=pc&uc_param_str=", "https://elsewhere.invalid/"] {
+            let rig = try ProviderRig(base) { endpoint in
+                guard endpoint == tokenCall else { return healthy(endpoint) }
+                var response = json("moved", code)
+                response.redirect = URL(string: target)
+                return response
+            }
+            let stray = SaveShareStub.strayRequests
+            try expect(try await rig.call("inspect_share", shareRequest).fails("unknown_cause", ["httpStatus": code]), "a redirected token request is refused: \(code)")
+            try expect(rig.stub.endpoints == once && SaveShareStub.strayRequests == stray, "a token request is not redirected: \(code)")
+        }
+    }
+    let challenged = try ProviderRig(base) { endpoint in
+        var response = healthy(endpoint)
+        if endpoint == tokenCall { response = json("{}", 401); response.challenge = .init(method: NSURLAuthenticationMethodHTTPBasic) }
+        return response
+    }
+    try expect(try await challenged.call("inspect_share", shareRequest).fails("not_signed_in"), "a challenged token request means signed out")
+    try expect(challenged.stub.endpoints == once, "a challenged token request is sent once")
+
+    let broken = try ProviderRig(base) { endpoint in
+        if endpoint == tokenCall { throw URLError(.networkConnectionLost, userInfo: [NSLocalizedDescriptionKey: passcode]) }
+        return healthy(endpoint)
+    }
+    try expect(try await broken.call("inspect_share", shareRequest).fails("unknown_cause"), "a broken token request is reported without details")
+    try expect(broken.stub.endpoints == once, "a broken token request is not repeated")
+
+    let off = try ProviderRig(base) { endpoint in
+        if endpoint == tokenCall { try await Task.sleep(for: .seconds(60)) }
+        return healthy(endpoint)
+    }
+    async let reply = off.call("inspect_share", shareRequest)
+    try expect(await eventually { off.stub.endpoints == once }, "the token request is on its way")
+    off.session.disable()
+    try expect(try await reply.fails("entry_disabled"), "switch-off answers a running token request")
+    try expect(await eventually { off.stub.interruptions == 1 }, "switch-off ends the token request")
 }
 
 private func isHardened(_ own: URLSessionConfiguration) -> Bool {
@@ -286,7 +362,7 @@ private func checkRefusals(_ base: URL) async throws {
         (429, "{}", "unknown_cause", ["httpStatus": 429]), (503, "", "unknown_cause", ["httpStatus": 503]),
         (403, #"{"code":23018}"#, "unknown_cause", ["httpStatus": 403, "providerCode": 23018]),
         (200, "<html>", "unknown_cause", ["httpStatus": 200]),
-    ]
+    ] + [408, 425, 500, 502, 504].map { ($0, "", "unknown_cause", ["httpStatus": $0]) }
     for (code, body, kind, rest) in table {
         let label = "\(code) \(body)"
         for refused in [SaveShareEndpoint.member, list] {
@@ -298,6 +374,11 @@ private func checkRefusals(_ base: URL) async throws {
                 try expect(reply.fails(kind, rest), "\(refused) is refused: " + label)
             }
             try expect(rig.stub.endpoints == (refused == .member ? [.member] : [.accountInfo, list]), "a refusal is final: " + label)
+        }
+        for (refused, sent) in [(tokenCall, [.accountInfo, tokenCall]), (detailCall, [.accountInfo, tokenCall, detailCall])] as [(SaveShareEndpoint, [SaveShareEndpoint])] {
+            let rig = try ProviderRig(base) { $0 == refused ? json(body, code) : healthy($0) }
+            try expect(try await rig.call("inspect_share", shareRequest).fails(kind, rest), "\(refused) is refused: " + label)
+            try expect(rig.stub.endpoints == sent, "a refused share request is final: " + label)
         }
     }
 }
@@ -353,9 +434,10 @@ private func checkRelease(_ base: URL) async throws {
             try expect(rig.stub.endpoints.first == .member, "the client was used")
         }
         try expect(await eventually { client == nil }, "a finished client is released" + (unanswered ? " after a cancelled request" : ""))
-        let session = ends.ended { $0.connectionProxyDictionary?[mark] != nil }
-        try expect(session != nil, "a finished client ends its session" + (unanswered ? " after a cancelled request" : ""))
-        try expect(session.map(isHardened) == true, "the session has the hardened configuration")
+        // A weak reference is already nil while the client is still being released.
+        func session() -> URLSessionConfiguration? { ends.ended { $0.connectionProxyDictionary?[mark] != nil } }
+        try expect(await eventually { session() != nil }, "a finished client ends its session" + (unanswered ? " after a cancelled request" : ""))
+        try expect(session().map(isHardened) == true, "the session has the hardened configuration")
     }
 }
 
@@ -364,14 +446,14 @@ func runSaveShareProviderChecks() async throws {
     try FileManager.default.createDirectory(at: base, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
     defer { try? FileManager.default.removeItem(at: base) }
     let groups: [(String, (URL) async throws -> Void)] = [
-        ("requests", checkRequests), ("configuration", checkConfiguration), ("redirect", checkRedirect), ("authentication challenge", checkChallenge), ("body limit", checkLimit),
+        ("requests", checkRequests), ("share requests", checkShareRequests), ("share token once", checkShareTokenOnce), ("configuration", checkConfiguration), ("redirect", checkRedirect), ("authentication challenge", checkChallenge), ("body limit", checkLimit),
         ("cancellation", checkCancellation), ("early cancellation", checkEarlyCancellation), ("cookies", checkCookies), ("refusals", checkRefusals), ("failures", checkFailures), ("release", checkRelease),
     ]
     var failures = [String]()
     for (name, check) in groups {
         do { try await check(base) } catch { failures.append("\(name): \(error)") }
     }
-    if SaveShareStub.strayRequests != 0 { failures.append("a request was not one of the three allowed reads") }
+    if SaveShareStub.strayRequests != 0 { failures.append("a request was not one of the five allowed reads") }
     guard failures.isEmpty else { throw ProviderCheck("save-share provider: " + failures.joined(separator: "\n      ")) }
     print("PASS: \(groups.count) save-share provider transport groups (addresses, headers, redirects, challenges, limits, cancellation, cookies)")
 }

@@ -17,12 +17,20 @@ if CommandLine.arguments.dropFirst().elementsEqual(["--process-only"]) {
     try await runIsolatedProcessChecks()
     exit(0)
 }
+if CommandLine.arguments.dropFirst().elementsEqual(["--save-share-inspection-only"]) {
+    try await runSaveShareInspectionChecks()
+    exit(0)
+}
 if CommandLine.arguments.dropFirst().elementsEqual(["--save-share-only"]) || CommandLine.arguments.count == 1 {
     // Report independent groups even if one failed; an assertion is a test failure, not a process crash.
     var failed = false
     do { try await runSaveShareCoreChecks() }
     catch { failed = true; FileHandle.standardError.write(Data("FAIL: \(error)\n".utf8)) }
     do { try runSaveShareSocketChecks() }
+    catch { failed = true; FileHandle.standardError.write(Data("FAIL: \(error)\n".utf8)) }
+    do { try await runSaveShareInspectionChecks() }
+    catch { failed = true; FileHandle.standardError.write(Data("FAIL: \(error)\n".utf8)) }
+    do { try await runSaveShareInspectChecks() }
     catch { failed = true; FileHandle.standardError.write(Data("FAIL: \(error)\n".utf8)) }
     // Last: it also reports a request of an earlier group that was not allowed.
     do { try await runSaveShareProviderChecks() }

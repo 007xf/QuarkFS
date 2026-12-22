@@ -17,7 +17,7 @@ private final class R1RedactionProvider: @unchecked Sendable {
     var errorCalls: Int { lock.withLock { refusals } }
     func answer(_ e: SaveShareEndpoint) throws -> SaveShareFixtureResponse {
         let step: Step
-        switch e { case .member: step = .member; case .accountInfo: step = .account; case .list: step = .list }
+        switch e { case .member: step = .member; case .accountInfo: step = .account; default: step = .list }
         let (denied, broken) = lock.withLock {
             if step == refused { refusals += 1; carriedCookie = SaveShareStub.cookie == SaveShareR1Fixture.syntheticCookie; return (true, broken) }
             return (false, false)
@@ -34,7 +34,7 @@ private final class R1RedactionProvider: @unchecked Sendable {
             switch e {
             case .member: obj = ["code": 0, "status": 200, "data": ["total_capacity": 1000, "use_capacity": 20]]
             case .accountInfo: obj = ["success": true, "code": "OK", "msg": "", "data": ["user_id": Self.user]]
-            case .list: obj = ["code": 0, "status": 200, "data": ["list": [["dir": true, "fid": "f1", "file_name": Self.folder]]]]
+            default: obj = ["code": 0, "status": 200, "data": ["list": [["dir": true, "fid": "f1", "file_name": Self.folder]]]]
             }
         }
         return .init(status: denied ? 503 : 200, body: try JSONSerialization.data(withJSONObject: obj))

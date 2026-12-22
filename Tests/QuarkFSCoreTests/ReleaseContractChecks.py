@@ -27,6 +27,11 @@ def check_readme_links(root, overview):
 
 
 check_readme_links(REPO, "01 项目说明.md")
+for source in sorted((REPO / "Sources/QuarkFSCore").glob("SaveShare*.swift")):
+    # These files handle the cookie, passcodes and share tokens. What they may record goes through their callers.
+    call = re.search(r"\b(?:print|debugPrint|dump|fputs|NSLog|os_log|Logger|OSLog)\s*\(|\bFileHandle\.standard(?:Error|Output)\b",
+                     source.read_text(encoding="utf-8"))
+    require(call is None, f"the save-share core must not log: {source.name}")
 with (REPO / "Resources/Info.plist").open("rb") as f:
     expected = plistlib.load(f)
 version = expected["CFBundleShortVersionString"]

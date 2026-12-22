@@ -46,7 +46,7 @@ private final class FixtureState: @unchecked Sendable {
     private var hook: Hook
     private var available = true, version = "fixture-1", running = false, fails = false
     init(_ hook: @escaping Hook = { endpoint in
-        switch endpoint { case .member: return sample(fMember); case .accountInfo: return sample(fInfo); case .list: return sample(fList) }
+        switch endpoint { case .member: return sample(fMember); case .accountInfo: return sample(fInfo); default: return sample(fList) }
     }) { self.hook = hook }
     func call(_ e: SaveShareEndpoint) async throws -> SaveShareFixtureResponse {
         let h = lock.withLock { endpoints.append(e); return hook }
@@ -125,7 +125,7 @@ private func checkWire(_ rig: CoreRig) async throws {
     for token in ["null","42","\"wrong\"","true","{}"] {
         try kind(await r.raw("{\"requestId\":\"r\",\"protocolVersion\":1,\"token\":\(token),\"op\":\"wrong\"}"),"unauthorized")
     }
-    for op in ["inspect_share","save_share","create_folder","refresh_cache","unknown"] {
+    for op in ["save_share","create_folder","refresh_cache","unknown"] {
         try kind(try await r.call(op),"invalid_request",("field","op"))
     }
     for (k, value) in [("page","true"),("page","1e0"),("page","1.0"),("page","0"),("page","101"),
@@ -346,6 +346,15 @@ private func checkCookieParity() throws {
         ("a=1", "a=2; Expires=Wed, 09-Jun-2021 10:18:14 GMT", ""),
         ("a=1", "a=2; Expires=Wed, 09 Jun 2021 10:18:14 +0000", ""),
         ("a=1", "a=2; Expires=Wed, 09 Jun 2021 10:18:14 +08", ""),
+        ("a=1", "a=2; Expires=Wed, 09 Jun 2021 10:18:14 +0A", "a=2"),
+        ("a=1; ; b=2", "b=3", "a=1; b=3"),
+        ("a=1", "a=2; Expires=Wed, 09 Jun 2021 10:18:14 GMT+0008", ""),
+        ("a=1", "a=2; Expires=Wed, 09 Jun 2021 10:18:14 UTCT", "a=2"),
+        ("a=1", "a=2; Expires=Tue, 14 Nov 2023 23:13:20 GMT+8", "a=2"),
+        ("a=1", "a=2; Expires=Tue, 14 Nov 2023 21:13:20 GMT-23", ""),
+        ("a=1", "a=2; Expires=Wed, 09 Jun 2021 10:18:14 GMT+24", "a=2"),
+        ("a=1", "a=2; Expires=Wed, 09 Jun 2021 10:18:14 GMT+", "a=2"),
+        ("a=1", "a=2; Expires=Wed, 09 Jun 2021 10:18:14 UTC", ""),
         ("a=1", "a=2; Expires=Tue, 14 Nov 2023 23:13:20 +08", "a=2"),
         ("a=1", "a=2; Expires=Wed, 09 Jun 2021 10:18:14 +0800", "a=2"),
         ("a=1", "a=2; Expires=Wed, 09 Jun 2021 10:18:14 -000000023", ""),
@@ -383,6 +392,47 @@ private func checkByteKeys(_ dir: URL) async throws {
     rig.state.replace { e in sample(e == .member ? body : fInfo) }
     _ = try result(await rig.call())
     try expect(rig.state.seen() == [.member,.accountInfo], "distinct provider extra fields")
+
+    // Older systems hash only the first 80 bytes of a Data, which would make a
+    // dictionary with many longer keys quadratic.
+    func best(_ key: (Int) -> String) throws -> Duration {
+        let text = Data(("{" + (10_000..<18_000).map { "\"" + key($0) + "\":1" }.joined(separator: ",") + "}").utf8)
+        return try (0..<3).map { _ in
+            let start = ContinuousClock.now
+            try expect(SaveShareJSONReader.parse(text) != nil, "many keys")
+            return ContinuousClock.now - start
+        }.min() ?? .zero
+    }
+    let fill = String(repeating: "x", count: 100), early = try best { "\($0)" + fill }, late = try best { fill + "\($0)" }
+    try expect(late < early * 5, "keys that differ late take \(Int(late / early)) times as long as those that differ early")
+
+    // Swift's own String comparison brings such a run into canonical order
+    // first, in quadratic time: 64 KB of it would block a thread for seconds.
+    func run(_ n: Int) -> String { String(repeating: "\u{301}", count: n) + String(repeating: "\u{316}", count: n) }
+    // Compared with a plain name of the same size, so that the speed of the
+    // machine does not matter; the best of three, so that a pause does not.
+    func likePlain(_ n: Int, _ label: String, _ work: (String) async throws -> Data) async throws -> Data {
+        var best = [Duration](repeating: .seconds(60), count: 2), answer = Data()
+        for _ in 0..<3 {
+            for (index, name) in [String(repeating: "x", count: run(n).utf8.count), run(n)].enumerated() {
+                let start = ContinuousClock.now
+                answer = try await work(name)
+                best[index] = min(best[index], ContinuousClock.now - start)
+            }
+        }
+        try expect(best[1] < best[0] * 20, "\(label) takes \(Int(best[1] / best[0])) times as long as a plain one")
+        return answer
+    }
+    _ = try result(await likePlain(16_300, "a long request field name") { await rig.raw("{" + wire + ",\"" + $0 + "\":1}") })
+    try kind(await likePlain(16_300, "a long operation name") {
+        await rig.raw("{" + wire.replacingOccurrences(of: #""op":"status""#, with: "\"op\":\"" + $0 + "\"") + "}")
+    }, "invalid_request", ("field","op"))
+    _ = try result(await likePlain(65_500, "a long provider field name") { name in
+        let member = "{\"" + name + "\":1," + String(fMember.dropFirst())
+        rig.state.advance(6)
+        rig.state.replace { e in sample(e == .member ? member : fInfo) }
+        return try await rig.call()
+    })
 }
 
 private func expectNoReason(_ data: Data) throws {
@@ -400,7 +450,7 @@ private func checkLateGeneration(_ dir: URL) async throws {
                 if e == endpoint {
                     if install { holder.install("second=fake") } else { holder.clear() }
                 }
-                switch e { case .member: return sample(fMember); case .accountInfo: return sample(fInfo); case .list: return sample(fList) }
+                switch e { case .member: return sample(fMember); case .accountInfo: return sample(fInfo); default: return sample(fList) }
             }
             let answer = try await r.call(testedOp)
             try kind(answer, endpoint == list ? "not_signed_in" : "unknown_cause")
@@ -462,7 +512,7 @@ private func checkAccountSwitch(_ dir: URL) async throws {
             switch e {
             case .member: return sample(fMember)
             case .accountInfo: return sample(#"{"success":true,"code":"0","msg":"","data":{"user_id":"second-fixture-user"}}"#)
-            case .list: return sample(fList)
+            default: return sample(fList)
             }
         }
         guard let b = try result(await r.call(first))["accountId"] as? String else { throw CoreCheck("B identity") }

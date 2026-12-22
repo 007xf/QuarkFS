@@ -31,7 +31,7 @@ public final class SaveShareProviderClient: Sendable {
     private func response(_ endpoint: SaveShareEndpoint, cookie: String, limit: Int,
                           receive: @Sendable ([String]) -> Void) async throws -> (Int, SaveShareJSONObject?) {
         let answer: SaveShareHTTPAnswer
-        do { answer = try await transport.get(endpoint, cookie: cookie, limit: limit); try Task.checkCancellation() }
+        do { answer = try await transport.send(endpoint, cookie: cookie, limit: limit); try Task.checkCancellation() }
         catch { throw SaveShareFailure(.unknownCause) }
         guard (100...599).contains(answer.status) else { throw SaveShareFailure(.unknownCause) }
         guard !(300...399).contains(answer.status) else { throw SaveShareFailure(.unknownCause, httpStatus: answer.status) }
@@ -42,19 +42,20 @@ public final class SaveShareProviderClient: Sendable {
         guard let body = answer.body else { throw SaveShareFailure(.unknownCause, httpStatus: answer.status) }
         return (answer.status, SaveShareJSONReader.parse(body)?.object)
     }
+    /// `data` of the answer, and the whole answer for what stands next to `data`.
     private func drive(_ endpoint: SaveShareEndpoint, cookie: String, limit: Int,
-                       receive: @Sendable ([String]) -> Void) async throws -> SaveShareJSONObject {
+                       receive: @Sendable ([String]) -> Void) async throws -> (data: SaveShareJSONObject, root: SaveShareJSONObject) {
         let (status, root) = try await response(endpoint, cookie: cookie, limit: limit, receive: receive)
         let code = root?["code"]?.int64.flatMap { Int(exactly: $0) }
         if (200...299).contains(status) || (400...499).contains(status), code == 31001 { throw SaveShareFailure(.notSignedIn) }
-        guard (200...299).contains(status), code == 0, let envelope = root?["status"]?.int64,
-              (envelope == 0 || envelope == 200), let data = root?["data"]?.object else {
+        guard (200...299).contains(status), let root, code == 0, let envelope = root["status"]?.int64,
+              (envelope == 0 || envelope == 200), let data = root["data"]?.object else {
             throw SaveShareFailure(.unknownCause, httpStatus: status, providerCode: code)
         }
-        return data
+        return (data, root)
     }
     func quota(cookie: String, limit: Int, receive: @Sendable ([String]) -> Void) async throws -> SaveShareQuota {
-        let d = try await drive(.member, cookie: cookie, limit: limit, receive: receive)
+        let d = try await drive(.member, cookie: cookie, limit: limit, receive: receive).data
         guard let total = d["total_capacity"]?.int64, let used = d["use_capacity"]?.int64, total >= 0, used >= 0 else {
             throw SaveShareFailure(.unknownCause)
         }
@@ -79,7 +80,7 @@ public final class SaveShareProviderClient: Sendable {
     }
     func folders(parent: String, page: Int, size: Int, account: String, cookie: String, limit: Int,
                  receive: @Sendable ([String]) -> Void) async throws -> SaveSharePage {
-        let d = try await drive(.list(parent: parent, page: page, size: size), cookie: cookie, limit: limit, receive: receive)
+        let d = try await drive(.list(parent: parent, page: page, size: size), cookie: cookie, limit: limit, receive: receive).data
         guard case let .array(entries)? = d["list"], entries.count <= size else { throw SaveShareFailure(.unknownCause) }
         var folders = [SaveShareFolder](), skipped = 0
         for entry in entries {
@@ -93,5 +94,21 @@ public final class SaveShareProviderClient: Sendable {
         }
         return SaveSharePage(accountId: account, parentFolderId: parent, folders: folders,
                              skippedFolderCount: skipped, page: page, hasMore: entries.count == size)
+    }
+
+    func grant(share id: String, passcode: String?, cookie: String, limit: Int,
+               receive: @Sendable ([String]) -> Void) async throws -> SaveShareGrant {
+        do {
+            let endpoint = SaveShareEndpoint.shareToken(id: id, passcode: passcode ?? "")
+            return try SaveShareInspectAnswer.grant(try await drive(endpoint, cookie: cookie, limit: limit, receive: receive).data)
+        } catch let failure as SaveShareFailure {
+            throw SaveShareInspectAnswer.refusal(failure, passcodeGiven: passcode != nil)
+        }
+    }
+    func listing(share id: String, token: String, folder: String, page: Int, cookie: String, limit: Int,
+                 receive: @Sendable ([String]) -> Void) async throws -> SaveShareListing {
+        let endpoint = SaveShareEndpoint.shareDetail(id: id, token: token, parent: folder, page: page)
+        return try SaveShareInspectAnswer.listing(try await drive(endpoint, cookie: cookie, limit: limit, receive: receive).root,
+                                                  pageSize: SaveShareEndpoint.sharePageSize)
     }
 }

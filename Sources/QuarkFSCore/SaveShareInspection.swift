@@ -1,0 +1,198 @@
+import Foundation
+
+// The part of `inspect_share` that only computes: what a request may say, what
+// the provider's answers mean, and what they add up to. It sends nothing.
+//
+// The names of the provider's fields, and the code 41008, are those that other
+// clients of the same service read. They are NOT verified against the service.
+
+package struct SaveShareInvalidField: Error { package let field: SaveShareField }
+
+package struct SaveShareInspectRequest: Sendable {
+    package let shareId: String, passcode: String?, expectedAccountId: String?
+
+    /// Nothing is cleaned or repaired: what the player asks about must be what
+    /// it shows to the user. Compared as bytes, because Swift takes different
+    /// Unicode forms of a text for equal.
+    package init(_ params: SaveShareJSONObject) throws {
+        let prefix = "https://pan.quark.cn/s/".utf8
+        guard let url = params["shareUrl"]?.string, url.utf8.starts(with: prefix) else { throw SaveShareInvalidField(field: .shareUrl) }
+        shareId = String(decoding: url.utf8.dropFirst(prefix.count), as: UTF8.self)
+        guard SaveShareWire.identifier(shareId) else { throw SaveShareInvalidField(field: .shareUrl) }
+
+        passcode = params["passcode"]?.string
+        if params["passcode"] != nil {
+            guard let passcode, (1...64).contains(passcode.utf8.count), !passcode.unicodeScalars.contains(where: {
+                $0.properties.isWhitespace || $0.properties.generalCategory == .control || $0.properties.generalCategory == .format
+            }) else { throw SaveShareInvalidField(field: .passcode) }
+        }
+        expectedAccountId = params["expectedAccountId"]?.string
+        if params["expectedAccountId"] != nil {
+            guard let expectedAccountId, SaveShareWire.accountID(expectedAccountId) else { throw SaveShareInvalidField(field: .expectedAccountId) }
+        }
+    }
+}
+
+package struct SaveShareGrant: Sendable { package let token: String, title: String? }
+
+/// One page of a folder of the share.
+package struct SaveShareListing: Sendable {
+    struct Entry: Sendable {
+        /// Absent if the provider cannot be asked about it.
+        let id: String?
+        /// As the engine shows it; absent if that is not certain.
+        let name: String?
+        let isDirectory: Bool, size: Int64, formatType: String?
+    }
+    let entries: [Entry]
+    let isFull: Bool
+    /// How many entries the folder has, if the provider says so.
+    let total: Int64?
+}
+
+package enum SaveShareInspectAnswer {
+    package static func grant(_ data: SaveShareJSONObject) throws -> SaveShareGrant {
+        guard let token = data["stoken"]?.string, !token.isEmpty else { throw SaveShareFailure(.unknownCause) }
+        return SaveShareGrant(token: token, title: data["title"]?.string)
+    }
+
+    /// Takes the whole answer: the total stands next to `data`, not in it.
+    package static func listing(_ root: SaveShareJSONObject, pageSize: Int) throws -> SaveShareListing {
+        guard case let .array(list)? = root["data"]?.object?["list"], list.count <= pageSize else { throw SaveShareFailure(.unknownCause) }
+        let entries = try list.map { value in
+            guard let o = value.object else { throw SaveShareFailure(.unknownCause) }
+            let isDirectory = o["dir"]?.bool == true
+            // Without the size of every file the sum would be a wrong promise.
+            guard let size = isDirectory ? 0 : o["size"]?.int64, size >= 0 else { throw SaveShareFailure(.unknownCause) }
+            let id = o["fid"]?.string, type = o["format_type"]?.string
+            return SaveShareListing.Entry(id: id.flatMap { SaveShareWire.identifier($0) ? $0 : nil }, name: name(o["file_name"]?.string),
+                                          isDirectory: isDirectory, size: size, formatType: type.flatMap { isFormatType($0) ? $0 : nil })
+        }
+        return SaveShareListing(entries: entries, isFull: list.count == pageSize, total: root["metadata"]?.object?["_total"]?.int64)
+    }
+
+    /// Only a missing passcode is recognised. That a passcode is wrong or a link
+    /// invalid is not said before the provider's answers to these are measured.
+    package static func refusal(_ failure: SaveShareFailure, passcodeGiven: Bool) -> SaveShareFailure {
+        guard !passcodeGiven, failure.kind == .unknownCause, failure.providerCode == 41008, let status = failure.httpStatus,
+              (200...299).contains(status) || (400...499).contains(status) else { return failure }
+        return SaveShareFailure(.passcodeRequired)
+    }
+
+    static func name(_ raw: String?) -> String? {
+        raw.flatMap(SaveShareName.decodeFileName).flatMap { SaveShareName.isPathSegment($0) ? $0 : nil }
+    }
+    private static func isFormatType(_ text: String) -> Bool {
+        (1...64).contains(text.utf8.count) && text.utf8.allSatisfy {
+            (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || ".+_/-".utf8.contains($0)
+        }
+    }
+}
+
+/// What is known of the share. Everything found is counted; `items` has only
+/// what has a certain path.
+package struct SaveShareTree: Sendable {
+    struct Item: Encodable, Sendable { let relativePath: String, isDirectory: Bool, sizeBytes: Int64, formatType: String? }
+    var topLevel = 0, files = 0, folders = 0, skipped = 0, size: Int64 = 0
+    var items = [Item]()
+    /// Something is left that was not read; the numbers are lower bounds.
+    var truncated = false
+}
+
+package enum SaveShareWalk {
+    private struct Folder {
+        let id: String
+        /// Empty for the share itself, absent below a name that is not certain.
+        let path: String?
+        let depth: Int
+    }
+
+    /// Level by level, so that the top level, which decides whether the share
+    /// can be saved, is complete before a limit is reached.
+    package static func run(root: String, limits: SaveShareLimits,
+                            page: (_ folder: String, _ number: Int) async throws -> SaveShareListing) async throws -> SaveShareTree {
+        var tree = SaveShareTree(), pages = 0
+        var queue = [Folder(id: root, path: "", depth: 0)][...], entered: Set = [root]
+
+        /// False if something of the folder is left that cannot be read.
+        func read(_ folder: Folder) async throws -> Bool {
+            var known = Set<String>(), count = 0, number = 0, isTotal = false
+            while pages < limits.inspectPages {
+                try Task.checkCancellation()
+                pages += 1; number += 1
+                let listing = try await page(folder.id, number), before = count
+                for entry in listing.entries {
+                    // Pages overlap if the share changes meanwhile, or if the
+                    // provider sends its last page again.
+                    if let id = entry.id, !known.insert(id).inserted { continue }
+                    guard tree.files + tree.folders < limits.inspectItems else { return false }
+                    count += 1
+                    try add(entry, of: folder)
+                }
+                let isMissing = listing.total.map { $0 > Int64(count) } ?? false
+                isTotal = listing.total == Int64(count)
+                if count == before { return !isMissing }
+                // A page may have fewer entries than asked for and not be the last.
+                if !isMissing, !listing.isFull { return true }
+            }
+            // No page is left to make sure that a full one was the last.
+            return isTotal
+        }
+        func add(_ entry: SaveShareListing.Entry, of folder: Folder) throws {
+            let depth = folder.depth + 1
+            let path = folder.path.flatMap { parent in entry.name.map { parent.isEmpty ? $0 : parent + "/" + $0 } }.flatMap { $0.utf8.count <= 2048 ? $0 : nil }
+            if let path { tree.items.append(.init(relativePath: path, isDirectory: entry.isDirectory, sizeBytes: entry.size, formatType: entry.formatType)) }
+            else { tree.skipped += 1 }
+            if depth == 1 { tree.topLevel += 1 }
+            guard entry.isDirectory else {
+                tree.files += 1
+                let (sum, overflow) = tree.size.addingReportingOverflow(entry.size)
+                guard !overflow else { throw SaveShareFailure(.unknownCause) }
+                tree.size = sum
+                return
+            }
+            tree.folders += 1
+            guard let id = entry.id, depth < limits.inspectDepth else { tree.truncated = true; return }
+            if entered.insert(id).inserted { queue.append(Folder(id: id, path: path, depth: depth)) }
+        }
+
+        while let folder = queue.popFirst() {
+            if try await read(folder) { continue }
+            tree.truncated = true
+            // The number at the top decides whether the share can be saved, and
+            // it must not be too small.
+            if folder.depth == 0, tree.topLevel <= limits.inspectTopLevelItems { throw SaveShareFailure(.unknownCause) }
+            if pages >= limits.inspectPages || tree.files + tree.folders >= limits.inspectItems { break }
+        }
+        return tree
+    }
+}
+
+/// `result` of the answer (contract section 4.3).
+package struct SaveShareInspection: Encodable, Sendable {
+    private enum Reason: String, Encodable { case empty = "empty_share", tooMany = "too_many_top_level_items" }
+    /// Written as `null` when it is open; a plain optional would be left out.
+    private struct Answer: Encodable {
+        let value: Bool?
+        func encode(to encoder: Encoder) throws {
+            var container = encoder.singleValueContainer()
+            if let value { try container.encode(value) } else { try container.encodeNil() }
+        }
+    }
+    private let accountId: String, shareId: String, title: String?
+    private let topLevelItemCount: Int, saveable: Bool, notSaveableReason: Reason?
+    private let fileCount: Int, folderCount: Int, totalSizeBytes: Int64, skippedItemCount: Int, truncated: Bool
+    private let freeBytes: Int64, hasEnoughSpace: Answer
+    private let items: [SaveShareTree.Item]
+
+    package init(accountId: String, shareId: String, title: String?, tree: SaveShareTree, freeBytes: Int64, limits: SaveShareLimits) {
+        self.accountId = accountId; self.shareId = shareId; self.title = SaveShareInspectAnswer.name(title)
+        topLevelItemCount = tree.topLevel
+        notSaveableReason = tree.topLevel == 0 ? .empty : tree.topLevel > limits.inspectTopLevelItems ? .tooMany : nil
+        saveable = notSaveableReason == nil
+        fileCount = tree.files; folderCount = tree.folders; totalSizeBytes = tree.size
+        skippedItemCount = tree.skipped; truncated = tree.truncated; items = tree.items
+        self.freeBytes = freeBytes
+        hasEnoughSpace = Answer(value: freeBytes < tree.size ? false : tree.truncated ? nil : true)
+    }
+}

@@ -285,15 +285,16 @@ private func runSaveShareSignalCheck() throws {
         if child.isRunning { child.terminate() }
         child.waitUntilExit()
     }
-    func next(_ byte: UInt8) throws {
+    func next(_ byte: UInt8, within milliseconds: Int32, phase: String) throws {
         var p = pollfd(fd: output.fileHandleForReading.fileDescriptor, events: Int16(POLLIN), revents: 0)
-        try ssRequire(poll(&p,1,1400) == 1 && (try? output.fileHandleForReading.read(upToCount: 1)) == Data([byte]), "signal child handshake")
+        try ssRequire(poll(&p, 1, milliseconds) == 1 && (try? output.fileHandleForReading.read(upToCount: 1)) == Data([byte]), phase)
     }
-    try next(82)
+    // Python startup, unlike signal delivery to an already-ready child, can stall on a busy build host.
+    try next(82, within: 10_000, phase: "signal child startup handshake")
     guard let record = EngineProcessRecord(runningProcess: child.processIdentifier) else { throw SaveChannelTestError("missing child start record") }
     let wrong = try JSONSerialization.data(withJSONObject: ["pid": record.pid, "startSeconds": record.startSeconds+1, "startMicroseconds": record.startMicroseconds])
     let stale = try JSONDecoder().decode(EngineProcessRecord.self, from: wrong)
     try ssRequire(!SaveShareDirectoryRefresh.send(to: stale), "reject wrong process start time")
     try ssRequire(SaveShareDirectoryRefresh.send(to: record), "signal owned ready child")
-    try next(72)
+    try next(72, within: 1_400, phase: "signal child delivery handshake")
 }

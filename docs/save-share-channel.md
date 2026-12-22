@@ -441,6 +441,7 @@ Inspects one Quark share link online before the player presents its confirmation
 - **Space reporting:** Insufficient space is reported via `hasEnoughSpace: false`, **never** via the `no_space` error.
 - **Saveability (`saveable`, `notSaveableReason`) *(Owner decision)*:** `saveable` is `false` when `topLevelItemCount == 0` (`notSaveableReason: "empty_share"`) or `topLevelItemCount > 100` (`notSaveableReason: "too_many_top_level_items"`), allowing the player to inform the user before confirmation and point the user to the Quark app.
 - **Path rules and skipped entries:** Section 8 syntax rules apply to `items[].relativePath` in its relative form (no leading `/`; the `2048`-byte limit is measured on the relative form). Any entry whose normalized path fails Section 8 or cannot be determined with certainty (including every entry below such a directory) is omitted from `items` and counted in `skippedItemCount`; `fileCount`, `folderCount`, and `totalSizeBytes` count every entry the provider reported (including skipped entries).
+- **Paging inside a share:** another page of a folder is read after a full page, and also after a shorter one as long as the total that the provider gives for the folder is larger than the number of entries read. A page without a new entry ends the folder.
 - **Possible error kinds:** `entry_disabled`, `version_not_supported`, `unauthorized`, `invalid_request`, `not_signed_in`, `account_mismatch`, `link_invalid`, `passcode_required`, `passcode_wrong`, `busy`, `rate_limited`, `unknown_cause`.
 
 **Request `params`:**
@@ -458,14 +459,14 @@ Inspects one Quark share link online before the player presents its confirmation
 | `accountId` | String | Yes | Active `accountId`. |
 | `shareId` | String | Yes | `<shareId>` extracted from `shareUrl`. |
 | `title` | String | No | Engine-normalized share title, if returned by provider. |
-| `topLevelItemCount` | Integer | Yes | Count of top-level entries at the share root. |
+| `topLevelItemCount` | Integer | Yes | Count of top-level entries at the share root. Exact up to `100`, since `saveable` depends on it: if the root could not be listed to its end and no more than `100` entries are known, the answer is `unknown_cause`. Above `100` it is a lower bound if `truncated == true`. |
 | `saveable` | Boolean | Yes | *(Owner decision)* `true` iff `1 <= topLevelItemCount <= 100`. |
 | `notSaveableReason` | String | When `saveable == false` | *(Owner decision)* `"empty_share"` or `"too_many_top_level_items"`. |
 | `fileCount` | Integer | Yes | Total non-directory files reported by provider (including any skipped from `items`; lower bound if `truncated == true`). |
 | `folderCount` | Integer | Yes | Total directories reported by provider (including any skipped from `items`; lower bound if `truncated == true`). |
 | `totalSizeBytes` | Int64 | Yes | Sum of reported file sizes in bytes (including any skipped from `items`; lower bound if `truncated == true`). |
 | `skippedItemCount` | Integer | Yes | Count of reported entries omitted from `items` because their normalized `relativePath` could not be determined with certainty or violated Section 8. |
-| `truncated` | Boolean | Yes | `true` if traversal hit caps (max depth `8`, max `20` pages, max `500` items). |
+| `truncated` | Boolean | Yes | `true` if anything of the share was left unread: traversal hit caps (max depth `8`, max `20` pages, max `500` items), a folder ended before the total the provider gives for it, or a folder has no usable provider ID. A folder at depth `8` is reported but not opened. An entry that the provider repeats within one folder counts once. |
 | `freeBytes` | Int64 | Yes | Current drive free space in bytes (`/1/clouddrive/member`). |
 | `hasEnoughSpace` | Boolean or `null` | Yes | `false` if `freeBytes < totalSizeBytes`; `true` if `!truncated && freeBytes >= totalSizeBytes`; `null` if `truncated && freeBytes >= totalSizeBytes`. |
 | `items` | Array of Object | Yes | Up to `500` inspected entries with valid relative paths (no provider file IDs or share tokens). |

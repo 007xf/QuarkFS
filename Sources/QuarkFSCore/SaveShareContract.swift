@@ -1,6 +1,6 @@
 import Foundation
 
-/// Wire sizes and timings for the two read operations. Times are in seconds.
+/// Wire sizes and timings for the read operations. Times are in seconds.
 public struct SaveShareLimits: Sendable {
     public var maxConnections = 4
     public var maxRequestBytes = 65_536
@@ -15,6 +15,10 @@ public struct SaveShareLimits: Sendable {
     public var writeTimeout: TimeInterval = 10
     public var statusTimeout: TimeInterval = 15
     public var listTimeout: TimeInterval = 20
+    public var inspectTimeout: TimeInterval = 30
+    /// How far `inspect_share` reads. Entries at the top of the share have depth 1.
+    public var inspectDepth = 8, inspectPages = 20, inspectItems = 500
+    public var inspectTopLevelItems = 100
     public init() {}
 }
 
@@ -27,15 +31,15 @@ public enum SaveShareErrorKind: String, Codable, Sendable, CaseIterable {
     case rateLimited = "rate_limited", busy, outcomeUnknown = "outcome_unknown", unknownCause = "unknown_cause"
 }
 
-enum SaveShareField: String, Encodable { case requestId, protocolVersion, op, params, parentFolderId, expectedAccountId, page, pageSize }
-enum SaveShareReason: String, Encodable { case identityUnavailable = "identity_unavailable", credentialUnavailable = "credential_unavailable", timeout }
-struct SaveShareFailure: Error, Encodable {
-    let kind: SaveShareErrorKind
-    let httpStatus: Int?
-    let providerCode: Int?
-    let retryAfterSeconds: Int?
-    let reason: SaveShareReason?
-    init(_ kind: SaveShareErrorKind, httpStatus: Int? = nil, providerCode: Int? = nil,
+package enum SaveShareField: String, Encodable { case requestId, protocolVersion, op, params, parentFolderId, expectedAccountId, page, pageSize, shareUrl, passcode }
+package enum SaveShareReason: String, Encodable { case identityUnavailable = "identity_unavailable", credentialUnavailable = "credential_unavailable", timeout }
+package struct SaveShareFailure: Error, Encodable {
+    package let kind: SaveShareErrorKind
+    package let httpStatus: Int?
+    package let providerCode: Int?
+    package let retryAfterSeconds: Int?
+    package let reason: SaveShareReason?
+    package init(_ kind: SaveShareErrorKind, httpStatus: Int? = nil, providerCode: Int? = nil,
          retryAfterSeconds: Int? = nil, reason: SaveShareReason? = nil) {
         self.kind = kind; self.httpStatus = httpStatus; self.providerCode = providerCode
         self.retryAfterSeconds = retryAfterSeconds; self.reason = reason
@@ -85,12 +89,13 @@ public enum SaveShareWire {
 
 /// JSON's integer grammar is stricter than Foundation's numeric coercions.
 /// Keep numeric tokens until the field's own bounds (rather than Double) are known.
-struct SaveShareJSONObject: Sendable {
-    fileprivate var fields = [Data: SaveShareJSON]()
+package struct SaveShareJSONObject: Sendable {
+    // Object identity is decoded UTF-8, not Unicode canonical equivalence. Not
+    // `Data`: older systems hash only its first 80 bytes.
+    fileprivate var fields = [[UInt8]: SaveShareJSON]()
 
-    // Object identity is decoded UTF-8, not Unicode canonical equivalence.
     subscript(_ field: StaticString) -> SaveShareJSON? {
-        field.withUTF8Buffer { fields[Data($0)] }
+        field.withUTF8Buffer { fields[Array($0)] }
     }
 }
 
@@ -106,17 +111,17 @@ struct SaveShareParsedRequest: Sendable {
     }
 }
 
-indirect enum SaveShareJSON: Sendable {
+package indirect enum SaveShareJSON: Sendable {
     case object(SaveShareJSONObject), array([SaveShareJSON]), string(String), number(String), bool(Bool), null
-    var object: SaveShareJSONObject? { if case let .object(v) = self { return v }; return nil }
+    package var object: SaveShareJSONObject? { if case let .object(v) = self { return v }; return nil }
     var string: String? { if case let .string(v) = self { return v }; return nil }
     var int64: Int64? { if case let .number(v) = self { return Int64(v) }; return nil }
     var bool: Bool? { if case let .bool(v) = self { return v }; return nil }
 }
 
-enum SaveShareJSONReader {
+package enum SaveShareJSONReader {
     private enum Malformed: Error { case invalid }
-    static func parse(_ data: Data) -> SaveShareJSON? {
+    package static func parse(_ data: Data) -> SaveShareJSON? {
         guard String(data: data, encoding: .utf8) != nil else { return nil }
         var p = Parser(Array(data))
         guard let result = try? p.value(0) else { return nil }
@@ -165,7 +170,7 @@ enum SaveShareJSONReader {
                 var object = SaveShareJSONObject()
                 if consume(125) { return .object(object) }
                 repeat {
-                    space(); let key = Data(try quoted().utf8); space()
+                    space(); let key = Array(try quoted().utf8); space()
                     guard object.fields[key] == nil, consume(58) else { throw Malformed.invalid }
                     object.fields[key] = try value(depth + 1); space()
                 } while consume(44)
