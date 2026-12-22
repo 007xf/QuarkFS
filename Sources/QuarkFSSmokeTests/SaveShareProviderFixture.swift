@@ -2,6 +2,16 @@ import Foundation
 import ObjectiveC
 import QuarkFSCore
 
+/// Waits until something happens in another task, at most two seconds.
+func eventually(_ condition: () -> Bool) async -> Bool {
+    let end = ContinuousClock.now.advanced(by: .seconds(2))
+    while !condition() {
+        if ContinuousClock.now >= end { return false }
+        try? await Task.sleep(for: .milliseconds(5))
+    }
+    return true
+}
+
 /// What a recorded request asks for. It is recognised only if every part of it
 /// is exactly what ADR 0006 allows, so each save-share test also checks method,
 /// address, query, headers and policies of all the requests it causes.
@@ -11,6 +21,10 @@ enum SaveShareEndpoint: Sendable, Equatable {
     case list(parent: String, page: Int, size: Int)
     case shareToken(id: String, passcode: String)
     case shareDetail(id: String, token: String, parent: String, page: Int)
+    case task(id: String, poll: Int)
+    /// The two writes. `name` is what is sent, not what the user typed.
+    case createFolder(parent: String, name: String)
+    case save(share: String, token: String, ids: [String], tokens: [String], destination: String)
 
     /// Strings are equal in any Unicode form of the same text; a request is not.
     static func == (a: Self, b: Self) -> Bool { a.bytes == b.bytes }
@@ -21,6 +35,9 @@ enum SaveShareEndpoint: Sendable, Equatable {
         case let .list(parent, page, size): ["list", parent, String(page), String(size)]
         case let .shareToken(id, passcode): ["shareToken", id, passcode]
         case let .shareDetail(id, token, parent, page): ["shareDetail", id, token, parent, String(page)]
+        case let .task(id, poll): ["task", id, String(poll)]
+        case let .createFolder(parent, name): ["createFolder", parent, name]
+        case let .save(share, token, ids, tokens, destination): ["save", share, token, destination, String(ids.count)] + ids + tokens
         }
         return parts.map { Array($0.utf8) }
     }
@@ -34,8 +51,8 @@ enum SaveShareEndpoint: Sendable, Equatable {
     private static let drive: Set = ["pr=ucpro", "fr=pc", "uc_param_str="]
     private static let listing = drive.union(["_fetch_total=1", "_fetch_sub_dirs=0", "_sort=file_type%3Aasc%2Cupdated_at%3Adesc",
                                               "fetch_all_file=1", "fetch_risk_file_name=1"])
-    private static let sharing = drive.union(["_fetch_banner=0", "_fetch_share=0", "_fetch_total=1", "_size=50",
-                                              "_sort=file_type%3Aasc%2Cupdated_at%3Adesc"])
+    private static let sharing = drive.union(["_fetch_banner=0", "_fetch_share=0", "_fetch_total=1", "_size=50", "_sort=file_type%3Aasc%2Cfile_name%3Aasc",
+                                              "fetch_relate_conversation=0", "force=0", "ver=2"])
 
     /// The values of exactly these names next to exactly these fixed fields.
     private static func values(_ names: Set<String>, _ fields: Set<String>, besides fixed: Set<String>) -> [String: String]? {
@@ -62,25 +79,51 @@ enum SaveShareEndpoint: Sendable, Equatable {
         return data
     }
 
-    init?(_ request: URLRequest) {
+    /// The body without any other field. One that is unknown, or occurs twice, is lost in the value but not in the length.
+    private static func exactly<T: Codable>(_ type: T.Type, _ body: Data) -> T? {
+        guard let value = try? JSONDecoder().decode(type, from: body), (try? JSONEncoder().encode(value))?.count == body.count else { return nil }
+        return value
+    }
+
+    /// `original` is the request as the client made it. In the other one the system has turned any body into a stream.
+    init?(_ request: URLRequest, original: URLRequest?) {
         guard request.cachePolicy == .reloadIgnoringLocalAndRemoteCacheData, !request.httpShouldHandleCookies, let url = request.url,
               let parts = URLComponents(url: url, resolvingAgainstBaseURL: false), parts.scheme == "https",
               parts.port == nil, parts.user == nil, parts.password == nil, parts.fragment == nil,
-              let query = parts.percentEncodedQuery else { return nil }
+              let query = parts.percentEncodedQuery, let original, original.timeoutInterval == 120,
+              original.allowsExpensiveNetworkAccess, original.allowsConstrainedNetworkAccess else { return nil }
         var sent = request.allHTTPHeaderFields ?? [:]
         guard let cookie = sent.removeValue(forKey: "Cookie"), !cookie.isEmpty else { return nil }
         let items = query.split(separator: "&", omittingEmptySubsequences: false).map(String.init), fields = Set(items)
         guard fields.count == items.count else { return nil }
         if request.httpMethod == "POST" {
-            guard parts.host == "drive-pc.quark.cn", parts.percentEncodedPath == "/1/clouddrive/share/sharepage/token", fields == Self.drive,
-                  sent.removeValue(forKey: "Content-Type") == "application/json", let body = Self.body(request),
-                  // Not every system shows the length to a `URLProtocol`.
-                  [nil, String(body.count)].contains(sent.removeValue(forKey: "Content-Length")), sent == Self.headers,
-                  let fields = try? JSONDecoder().decode([String: String].self, from: body), fields.count == 2,
-                  let id = fields["pwd_id"], let passcode = fields["passcode"],
-                  // A name that occurs twice is lost in `fields` but not in the length.
-                  (try? JSONEncoder().encode(fields))?.count == body.count else { return nil }
-            self = .shareToken(id: id, passcode: passcode)
+            let isStreamed = request.httpBodyStream != nil
+            guard parts.host == "drive-pc.quark.cn", fields == Self.drive, sent.removeValue(forKey: "Content-Type") == "application/json",
+                  let body = Self.body(request) else { return nil }
+            let length = sent.removeValue(forKey: "Content-Length")
+            guard sent == Self.headers else { return nil }
+            // A body given as data could be sent again by the system. The length of
+            // a stream is not known to it, so a write has to say that itself.
+            let isWrite = isStreamed && original.httpBodyStream != nil && original.httpBody == nil && length == String(body.count)
+            switch parts.percentEncodedPath {
+            case "/1/clouddrive/share/sharepage/token":
+                // Not every system shows the length to a `URLProtocol`.
+                guard [nil, String(body.count)].contains(length), let sent = Self.exactly([String: String].self, body), sent.count == 2,
+                      let id = sent["pwd_id"], let passcode = sent["passcode"] else { return nil }
+                self = .shareToken(id: id, passcode: passcode)
+            case "/1/clouddrive/file":
+                struct Folder: Codable { let pdir_fid: String, file_name: String, dir_path: String, dir_init_lock: Bool }
+                guard isWrite, let sent = Self.exactly(Folder.self, body), sent.dir_path.isEmpty, !sent.dir_init_lock else { return nil }
+                self = .createFolder(parent: sent.pdir_fid, name: sent.file_name)
+            case "/1/clouddrive/share/sharepage/save":
+                struct Save: Codable {
+                    let fid_list: [String], fid_token_list: [String], to_pdir_fid: String, pwd_id: String, stoken: String, pdir_fid: String, scene: String
+                }
+                guard isWrite, let sent = Self.exactly(Save.self, body), sent.pdir_fid == "0", sent.scene == "link",
+                      sent.fid_list.count == sent.fid_token_list.count else { return nil }
+                self = .save(share: sent.pwd_id, token: sent.stoken, ids: sent.fid_list, tokens: sent.fid_token_list, destination: sent.to_pdir_fid)
+            default: return nil
+            }
             return
         }
         guard request.httpMethod == "GET", sent == Self.headers, Self.body(request) == nil else { return nil }
@@ -99,6 +142,10 @@ enum SaveShareEndpoint: Sendable, Equatable {
             guard let values = Self.values(["pwd_id", "stoken", "pdir_fid", "_page"], fields, besides: Self.sharing), let id = values["pwd_id"],
                   let token = values["stoken"], let parent = values["pdir_fid"], let page = Self.number(values["_page"]) else { return nil }
             self = .shareDetail(id: id, token: token, parent: parent, page: page)
+        case ("drive-pc.quark.cn", "/1/clouddrive/task"):
+            guard let values = Self.values(["task_id", "retry_index"], fields, besides: Self.drive), let id = values["task_id"],
+                  let poll = Self.number(values["retry_index"]) else { return nil }
+            self = .task(id: id, poll: poll)
         default: return nil
         }
     }
@@ -115,6 +162,11 @@ struct SaveShareFixtureResponse: Sendable {
     /// only after the body has ended.
     var beforeRefusedRedirect: (@Sendable () async -> Void)?
     var challenge: Challenge?
+    /// The system asks for the body again before the answer, as it does when a
+    /// server refuses an HTTP/2 stream.
+    var asksForBodyAgain = false
+    /// An interim answer with this status comes before the answer.
+    var interim: Int?
     /// The connection breaks after the last chunk.
     var breaks = false
     /// Runs before the chunk with this index is delivered.
@@ -140,7 +192,7 @@ final class SaveShareStub: @unchecked Sendable {
 
     private let lock = NSLock()
     private let answer: Answer
-    private var requests = [(endpoint: SaveShareEndpoint, cookie: String)](), interrupted = 0
+    private var requests = [(endpoint: SaveShareEndpoint, cookie: String)](), interrupted = 0, bodies = 0
     /// Everything in it that could add to a request must be overruled.
     let configuration = URLSessionConfiguration.ephemeral
 
@@ -160,7 +212,7 @@ final class SaveShareStub: @unchecked Sendable {
     fileprivate static func owner(of load: SaveShareStubProtocol) -> SaveShareStub? {
         registry.withLock { object_getClass(load).flatMap { stubs[ObjectIdentifier($0)] } }
     }
-    /// Requests of any save-share test that were not exactly one of the five allowed reads.
+    /// Requests of any save-share test that were not exactly one of the allowed ones.
     static var strayRequests: Int { registry.withLock { stray } }
     static func strayed() { registry.withLock { stray += 1 } }
 
@@ -170,6 +222,9 @@ final class SaveShareStub: @unchecked Sendable {
         return try await Self.$cookie.withValue(cookie) { try await answer(endpoint) }
     }
     fileprivate func wasInterrupted() { lock.withLock { interrupted += 1 } }
+    fileprivate func gotBodyAgain() { lock.withLock { bodies += 1 } }
+    /// How often the client gave out the body of a request once more.
+    var repeatedBodies: Int { lock.withLock { bodies } }
     /// The Cookie header of every request, in order of arrival.
     var cookies: [String] { lock.withLock { requests.map(\.cookie) } }
     var endpoints: [SaveShareEndpoint] { lock.withLock { requests.map(\.endpoint) } }
@@ -182,25 +237,41 @@ extension SaveShareProviderClient {
     convenience init(offline: @escaping Offline) { self.init(configuration: SaveShareStub(offline).configuration) }
 }
 
-/// Notes the configuration of each session that is ended while it exists. Only
-/// that closes the connections; a session that is just released leaves them open.
+/// Notes each session that makes a request, or is ended, while it exists. Only
+/// that end closes the connections; a session that is just released leaves them open.
 final class SaveShareSessionEnds: @unchecked Sendable {
-    private let lock = NSLock(), method: Method, original: IMP
-    private var configurations = [URLSessionConfiguration]()
+    private typealias Note = (session: URLSession, configuration: URLSessionConfiguration)
+    private let lock = NSLock(), end: Method, ask: Method, originalEnd: IMP, originalAsk: IMP
+    private var ends = [Note](), requests = [Note]()
 
     init() {
-        let selector = #selector(URLSession.invalidateAndCancel)
-        method = class_getInstanceMethod(object_getClass(URLSession(configuration: .ephemeral)), selector)!
-        original = method_getImplementation(method)
-        let proceed = unsafeBitCast(original, to: (@convention(c) (URLSession, Selector) -> Void).self)
-        let note: @convention(block) (URLSession) -> Void = { [weak self] session in
-            if let self { self.lock.withLock { self.configurations.append(session.configuration) } }
-            proceed(session, selector)
+        let own: AnyClass? = object_getClass(URLSession(configuration: .ephemeral))
+        let endSelector = #selector(URLSession.invalidateAndCancel)
+        let askSelector = #selector(URLSession.dataTask(with:) as (URLSession) -> (URLRequest) -> URLSessionDataTask)
+        end = class_getInstanceMethod(own, endSelector)!; ask = class_getInstanceMethod(own, askSelector)!
+        originalEnd = method_getImplementation(end); originalAsk = method_getImplementation(ask)
+        let proceed = unsafeBitCast(originalEnd, to: (@convention(c) (URLSession, Selector) -> Void).self)
+        let task = unsafeBitCast(originalAsk, to: (@convention(c) (URLSession, Selector, NSURLRequest) -> Unmanaged<URLSessionDataTask>).self)
+        let noteEnd: @convention(block) (URLSession) -> Void = { [weak self] session in
+            if let self { self.lock.withLock { self.ends.append((session, session.configuration)) } }
+            proceed(session, endSelector)
         }
-        method_setImplementation(method, imp_implementationWithBlock(note))
+        let noteAsk: @convention(block) (URLSession, NSURLRequest) -> Unmanaged<URLSessionDataTask> = { [weak self] session, request in
+            if let self { self.lock.withLock { self.requests.append((session, session.configuration)) } }
+            return task(session, askSelector, request)
+        }
+        method_setImplementation(end, imp_implementationWithBlock(noteEnd)); method_setImplementation(ask, imp_implementationWithBlock(noteAsk))
     }
-    deinit { method_setImplementation(method, original) }
-    func ended(where matches: (URLSessionConfiguration) -> Bool) -> URLSessionConfiguration? { lock.withLock { configurations.first(where: matches) } }
+    deinit { method_setImplementation(end, originalEnd); method_setImplementation(ask, originalAsk) }
+    func ended(where matches: (URLSessionConfiguration) -> Bool) -> URLSessionConfiguration? { lock.withLock { ends.map(\.configuration).first(where: matches) } }
+    func count(where matches: (URLSessionConfiguration) -> Bool) -> Int { lock.withLock { ends.filter { matches($0.configuration) }.count } }
+    /// The number of requests, if each had a session to itself and all of these are ended.
+    func alone(where matches: (URLSessionConfiguration) -> Bool) -> Int? {
+        lock.withLock {
+            let own = requests.filter { matches($0.configuration) }.map { ObjectIdentifier($0.session) }
+            return Set(own).count == own.count && Set(own).isSubset(of: ends.map { ObjectIdentifier($0.session) }) ? own.count : nil
+        }
+    }
 }
 
 /// Hears what the client decided about a challenge.
@@ -223,7 +294,7 @@ class SaveShareStubProtocol: URLProtocol {
 
     override func startLoading() {
         loop = CFRunLoopGetCurrent()
-        guard let endpoint = SaveShareEndpoint(request), let stub = SaveShareStub.owner(of: self) else {
+        guard let endpoint = SaveShareEndpoint(request, original: task?.originalRequest), let stub = SaveShareStub.owner(of: self) else {
             SaveShareStub.strayed(); finished = true
             client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL)); return
         }
@@ -259,6 +330,20 @@ class SaveShareStubProtocol: URLProtocol {
         return HTTPURLResponse(url: request.url!, statusCode: response.status, httpVersion: "HTTP/1.1", headerFields: fields)!
     }
     private func deliver(_ response: SaveShareFixtureResponse) async {
+        if response.asksForBodyAgain, let task, let delegate = task.delegate {
+            let body: InputStream? = await withCheckedContinuation { answer in
+                // Without an own answer of the delegate the system would take the body from the request.
+                if delegate.urlSession?(.shared, task: task, needNewBodyStream: { answer.resume(returning: $0) }) == nil {
+                    answer.resume(returning: InputStream(data: Data()))
+                }
+            }
+            if body != nil { SaveShareStub.owner(of: self)?.gotBodyAgain() }
+        }
+        if let status = response.interim, let task {
+            // The system does not ask a `URLProtocol` for these.
+            task.delegate?.urlSession?(.shared, task: task, didReceiveInformationalResponse:
+                HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil)!)
+        }
         if let target = response.redirect {
             // Without this call the redirect delegate is never asked.
             await onLoop { self.client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: target), redirectResponse: self.head(response)) }

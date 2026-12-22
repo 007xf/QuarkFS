@@ -32,6 +32,14 @@ if CommandLine.arguments.dropFirst().elementsEqual(["--save-share-only"]) || Com
     catch { failed = true; FileHandle.standardError.write(Data("FAIL: \(error)\n".utf8)) }
     do { try await runSaveShareInspectChecks() }
     catch { failed = true; FileHandle.standardError.write(Data("FAIL: \(error)\n".utf8)) }
+    do { try await runSaveShareJournalChecks() }
+    catch { failed = true; FileHandle.standardError.write(Data("FAIL: \(error)\n".utf8)) }
+    do { try await runSaveShareWriteChecks() }
+    catch { failed = true; FileHandle.standardError.write(Data("FAIL: \(error)\n".utf8)) }
+    do { try await runSaveShareFolderChecks() }
+    catch { failed = true; FileHandle.standardError.write(Data("FAIL: \(error)\n".utf8)) }
+    do { try await runSaveShareSaveChecks() }
+    catch { failed = true; FileHandle.standardError.write(Data("FAIL: \(error)\n".utf8)) }
     // Last: it also reports a request of an earlier group that was not allowed.
     do { try await runSaveShareProviderChecks() }
     catch { failed = true; FileHandle.standardError.write(Data("FAIL: \(error)\n".utf8)) }

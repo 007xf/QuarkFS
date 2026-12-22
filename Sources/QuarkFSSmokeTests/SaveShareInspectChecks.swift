@@ -5,14 +5,6 @@ import QuarkFSCore
 /// made, in which order, for which cookie, and what ends them. What the answers
 /// add up to is checked without a provider in SaveShareInspectionChecks.
 private func expect(_ ok: Bool, _ label: String) throws { if !ok { throw ProviderCheck(label) } }
-private func eventually(_ condition: () -> Bool) async -> Bool {
-    let end = ContinuousClock.now.advanced(by: .seconds(2))
-    while !condition() {
-        if ContinuousClock.now >= end { return false }
-        try? await Task.sleep(for: .milliseconds(5))
-    }
-    return true
-}
 private func json(_ text: String, _ status: Int = 200) -> SaveShareFixtureResponse { .init(status: status, body: Data(text.utf8)) }
 
 private enum Mark {
@@ -39,6 +31,7 @@ private func listing(_ folder: (id: String, name: String)?, _ file: String, id: 
     case .shareDetail(_, _, Mark.outer, _): listing((Mark.inner, "剧集"), "时轨之门.mkv", id: Mark.file + "_2", size: 5)
     case .shareDetail: listing(nil, "雾港的回声.mkv", id: Mark.file + "_3", size: 7)
     case .list: json(#"{"code":0,"status":200,"data":{"list":[]}}"#)
+    case .task, .createFolder, .save: json("{}", 500)
     }
 }
 /// A provider that does something else at the request with this index.
@@ -182,6 +175,35 @@ private func checkPasscode(_ base: URL) async throws {
     }
     try expect(try await late.call("inspect_share", ["shareUrl": link]).fails("unknown_cause", ["httpStatus": 404, "providerCode": 41008]),
                "only the answer to the token request can ask for a passcode")
+    let later = try ProviderRig(base) { endpoint in
+        if case .shareDetail = endpoint { return json(#"{"code":41007,"status":404,"message":"\#(Mark.message)"}"#) }
+        return healthy(endpoint)
+    }
+    try expect(try await later.call("inspect_share", request).fails("unknown_cause", ["httpStatus": 200, "providerCode": 41007]), "or call it wrong")
+
+    // As the provider answered the web page: with other parts than the code, or with none.
+    let owner = #""data":{"author":{"nick_name":"\#(Mark.user)"},"title":"\#(Mark.title)","file_num":1},"#
+    let wrong = try ProviderRig(base) { endpoint in
+        if case .shareToken = endpoint { return json(#"{"code":41007,\#(owner)"status":404,"message":"\#(Mark.message)"}"#) }
+        return healthy(endpoint)
+    }
+    try expect(try await wrong.call("inspect_share", request).fails("passcode_wrong") && wrong.stub.endpoints.count == 2, "a wrong passcode is final")
+    try expect(try await wrong.call("inspect_share", ["shareUrl": link]).fails("unknown_cause", ["httpStatus": 200, "providerCode": 41007]), "no passcode cannot be a wrong one")
+    for code in [41006, 41010, 41012] {
+        // The link may end while it is being read.
+        for (index, target) in [(1, tokenCall), (2, page("0")), (4, page(Mark.inner))] {
+            let rig = try ProviderRig(base) { endpoint in
+                endpoint == target ? json(#"{"code":\#(code),"status":404,"message":"\#(Mark.message)","req_id":"r"}"#, 404) : healthy(endpoint)
+            }
+            try expect(try await rig.call("inspect_share", request).fails("link_invalid"), "\(code) at request \(index) means that the link has ended")
+            try expect(rig.stub.endpoints == Array(wholeWalk.prefix(index + 1)), "no call after \(code) at request \(index)")
+        }
+    }
+    let mine = try ProviderRig(base) { endpoint in
+        endpoint == page("0") ? json(#"{"code":0,"status":200,"data":{"is_owner":1,"list":[]}}"#) : healthy(endpoint)
+    }
+    let own = try await mine.call("inspect_share", request)
+    try expect(own.ok && own.result["saveable"] as? Bool == false && own.result["notSaveableReason"] as? String == "own_share", "the user's own share")
 }
 
 private func checkInterruptions(_ base: URL) async throws {

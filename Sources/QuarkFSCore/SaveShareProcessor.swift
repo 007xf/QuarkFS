@@ -15,7 +15,7 @@ public final class SaveShareSession: @unchecked Sendable {
         }
         wake.forEach { $0() }
     }
-    fileprivate func active<T>(_ f: () throws -> T) throws -> T {
+    func active<T>(_ f: () throws -> T) throws -> T {
         try lock.withLock {
             guard token != nil else { throw SaveShareFailure(.entryDisabled) }
             return try f()
@@ -33,13 +33,13 @@ public final class SaveShareSession: @unchecked Sendable {
             return diff == 0 ? nil : .unauthorized
         }
     }
-    fileprivate func watch(_ id: UUID, _ action: @escaping @Sendable () -> Void) -> Bool {
+    func watch(_ id: UUID, _ action: @escaping @Sendable () -> Void) -> Bool {
         lock.withLock {
             guard token != nil else { return false }
             watchers[id] = action; return true
         }
     }
-    fileprivate func unwatch(_ id: UUID) { lock.withLock { _ = watchers.removeValue(forKey: id) } }
+    func unwatch(_ id: UUID) { lock.withLock { _ = watchers.removeValue(forKey: id) } }
 }
 
 private enum SaveShareOp: Sendable {
@@ -51,6 +51,34 @@ private struct SaveShareStatus: Encodable {
     let signedIn: Bool, credentialUnavailable: Bool?, accountId: String?
     let totalBytes: Int64?, usedBytes: Int64?, freeBytes: Int64?
     let webdavRunning: Bool, appVersion: String
+}
+
+private struct SaveShareRefresh: Encodable { let dirCacheRefreshed: Bool, webdavRunning: Bool }
+
+/// At most `rate` requests in any span of time.
+struct SaveShareWindow {
+    private var times = [ContinuousClock.Instant]()
+    mutating func take(_ rate: Int, per span: TimeInterval, at time: ContinuousClock.Instant) throws {
+        let span = Duration.seconds(max(0, span))
+        times.removeAll { $0.advanced(by: span) <= time }
+        guard times.count < rate else {
+            throw SaveShareFailure(.rateLimited, retryAfterSeconds: Self.seconds(from: time, to: (times.first ?? time).advanced(by: span)))
+        }
+        times.append(time)
+    }
+    /// Whole seconds, rounded up, at least one.
+    static func seconds(from time: ContinuousClock.Instant, to end: ContinuousClock.Instant) -> Int {
+        let wait = time.duration(to: end).components
+        return max(1, Int(wait.seconds) + (wait.attoseconds > 0 ? 1 : 0))
+    }
+}
+
+/// All requests of the channel that ask the provider something share one limit.
+final class SaveShareRate: @unchecked Sendable {
+    private let lock = NSLock(), limits: SaveShareLimits, now: @Sendable () -> ContinuousClock.Instant
+    private var calls = SaveShareWindow()
+    init(_ limits: SaveShareLimits, now: @escaping @Sendable () -> ContinuousClock.Instant) { self.limits = limits; self.now = now }
+    func take() throws { try lock.withLock { try calls.take(limits.readRate, per: limits.readWindow, at: now()) } }
 }
 
 /// The operation does not join an uncooperative fixture on stop or deadline.
@@ -83,22 +111,28 @@ private final class SaveShareRace: @unchecked Sendable {
 
 public final class SaveShareProcessor: @unchecked Sendable {
     private let holder: SaveShareCookieHolder, provider: SaveShareProviderClient, salt: URL
+    private let writer: SaveShareWriter, rate: SaveShareRate
     private let present: @Sendable () throws -> Bool
-    private let running: @Sendable () -> Bool
+    private let running: @Sendable () -> Bool, refresh: @Sendable () -> Bool
     private let version: @Sendable () -> String
     private let limits: SaveShareLimits
     private let now: @Sendable () -> ContinuousClock.Instant
     private let lock = NSLock()
     private var reads = 0
-    private var calls = [ContinuousClock.Instant]()
+    private var refreshes = SaveShareWindow()
 
-    public init(holder: SaveShareCookieHolder, provider: SaveShareProviderClient, saltFile: URL,
+    /// `refreshWebDAV` and `webDAVRunning` have to return at once and may never
+    /// wait for the main thread: whoever turns the switch off waits for them.
+    package init(holder: SaveShareCookieHolder, provider: SaveShareProviderClient, saltFile: URL, journal: SaveShareJournal, records: SaveShareRecords,
                 credentialPresent: @escaping @Sendable () throws -> Bool, webDAVRunning: @escaping @Sendable () -> Bool,
-                appVersion: @escaping @Sendable () -> String, limits: SaveShareLimits = .init(),
+                refreshWebDAV: @escaping @Sendable () -> Bool, appVersion: @escaping @Sendable () -> String, limits: SaveShareLimits = .init(),
                 now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }) {
         self.holder = holder; self.provider = provider; self.salt = saltFile
-        self.present = credentialPresent; self.running = webDAVRunning; self.version = appVersion
+        self.present = credentialPresent; self.running = webDAVRunning; self.refresh = refreshWebDAV; self.version = appVersion
         self.limits = limits; self.now = now
+        rate = SaveShareRate(limits, now: now)
+        writer = SaveShareWriter(holder: holder, provider: provider, salt: saltFile, journal: journal, records: records, rate: rate, limits: limits,
+                                 present: credentialPresent, refresh: refreshWebDAV)
     }
 
     func clearCredentialsOnDisable() { holder.clear() }
@@ -119,9 +153,15 @@ public final class SaveShareProcessor: @unchecked Sendable {
         if let kind = session.auth(obj["token"]?.string) { return SaveShareWire.error(kind, requestId: id) }
         guard let name = obj["op"]?.string else { return invalid(id,.op) }
         let isStatus = name.utf8.elementsEqual("status".utf8), isInspect = name.utf8.elementsEqual("inspect_share".utf8)
-        guard isStatus || isInspect || name.utf8.elementsEqual("list_folders".utf8) else { return invalid(id,.op) }
+        let isRefresh = name.utf8.elementsEqual("refresh_cache".utf8)
+        guard isStatus || isInspect || isRefresh || request.writeOp != nil || name.utf8.elementsEqual("list_folders".utf8) else { return invalid(id,.op) }
         if obj["params"] != nil, obj["params"]?.object == nil { return invalid(id,.params) }
+        if isRefresh { return refreshCache(id, session) }
         let params = obj["params"]?.object ?? SaveShareJSONObject()
+        if let write = request.writeOp {
+            do { return await writer.respond(try SaveShareWriteRequest(write, params), id: id, session: session) }
+            catch { return invalid(id, (error as? SaveShareInvalidField)?.field) }
+        }
         let op: SaveShareOp
         if isStatus { op = .status }
         else if isInspect {
@@ -174,17 +214,15 @@ public final class SaveShareProcessor: @unchecked Sendable {
         } onCancel: { race.finish(stopped) }
     }
 
-    private func charge() throws {
-        try lock.withLock {
-            let t = now(), span = Duration.seconds(max(0,limits.readWindow))
-            calls.removeAll { $0.advanced(by: span) <= t }
-            guard calls.count < limits.readRate else {
-                let duration = t.duration(to: (calls.first ?? t).advanced(by: span)).components
-                let seconds = max(1, Int(duration.seconds) + (duration.attoseconds > 0 ? 1 : 0))
-                throw SaveShareFailure(.rateLimited, retryAfterSeconds: seconds)
+    /// Local and immediate: it needs no sign-in, no slot and no time limit.
+    private func refreshCache(_ id: String, _ session: SaveShareSession) -> Data {
+        do {
+            let isSent = try session.active {
+                try lock.withLock { try refreshes.take(limits.refreshRate, per: limits.refreshWindow, at: now()) }
+                return refresh()
             }
-            calls.append(t)
-        }
+            return SaveShareWire.success(SaveShareRefresh(dirCacheRefreshed: isSent, webdavRunning: running()), requestId: id, limit: limits.maxResponseBytes)
+        } catch { return SaveShareWire.failure((error as? SaveShareFailure) ?? SaveShareFailure(.unknownCause), requestId: id) }
     }
     private func status(_ data: SaveShareStatusData, id: String) -> Data {
         let q = data.quota
@@ -201,7 +239,7 @@ public final class SaveShareProcessor: @unchecked Sendable {
             try Task.checkCancellation()
             return try session.active { try holder.current(g, f) }
         }
-        func beforeCall() throws { try current { if !charged { try charge(); charged = true } } }
+        func beforeCall() throws { try current { if !charged { try rate.take(); charged = true } } }
         let receive: @Sendable ([String]) -> Void = { [holder] headers in
             guard !Task.isCancelled else { return }
             _ = try? session.active { holder.merge(headers, generation: g) }
@@ -224,18 +262,18 @@ public final class SaveShareProcessor: @unchecked Sendable {
         }
         func cache(_ s: SaveShareStatusData) throws -> Data {
             try Task.checkCancellation()
-            try session.active { try holder.store(status:s, at:now(), generation:g) }
+            try session.active { try holder.store(status:s, at:now(), for:snapshot) }
             let result = status(s,id:id)
             return try current { result }
         }
         do {
-            let exists = try present()
-            guard exists, let cookie = snapshot.cookie else {
+            let exists = try present(), isLocked = exists && snapshot.cookie == nil
+            guard exists, let cookie = snapshot.cookie, !cookie.isEmpty else {
                 if op.isStatus {
-                    let result = status(.init(signedIn:exists, unavailable:exists),id:id)
+                    let result = status(.init(signedIn:isLocked, unavailable:isLocked),id:id)
                     return try current { result }
                 }
-                throw exists ? SaveShareFailure(.unknownCause,reason:.credentialUnavailable) : SaveShareFailure(.notSignedIn)
+                throw isLocked ? SaveShareFailure(.unknownCause,reason:.credentialUnavailable) : SaveShareFailure(.notSignedIn)
             }
             switch op {
             case .status:

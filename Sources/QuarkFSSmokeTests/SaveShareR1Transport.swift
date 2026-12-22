@@ -20,8 +20,9 @@ struct SaveShareR1Fixture {
         let stub = SaveSocketStub(), holder = SaveShareCookieHolder()
         let read: SaveShareProviderClient.Offline
         if let provider { read = provider } else { read = { try await stub.response($0) } }
-        let processor = SaveShareProcessor(holder: holder, provider: .init(offline: read), saltFile: paths.salt,
-                                           credentialPresent: { true }, webDAVRunning: { false }, appVersion: { "fixture" },
+        let files = SaveShareTestFiles(paths.support, limits)
+        let processor = SaveShareProcessor(holder: holder, provider: .init(offline: read), saltFile: files.salt, journal: files.journal, records: files.records,
+                                           credentialPresent: { true }, webDAVRunning: { false }, refreshWebDAV: { false }, appVersion: { "fixture" },
                                            limits: limits)
         self.root = root; self.paths = paths; self.stub = stub; self.holder = holder
         self.owner = try SaveShareChannelOwner(paths: app, processor: processor, appVersion: appVersion, limits: limits)

@@ -2,14 +2,17 @@ import Foundation
 
 /// The provider reads of this entry (ADR 0006, section 2). The list is closed:
 /// neither a request nor a provider answer can supply an address or a query name.
-/// The two `share` reads are known from the code of other clients only. Their
-/// addresses, names and page size are not verified against the provider.
+/// Paths and names of `list`, the two `share` reads and `task` are those that the
+/// provider's web page was measured to use. It sends the `share` reads to another
+/// host; that this one answers them is known from the code of other clients only.
 enum SaveShareEndpoint: Sendable, Equatable {
     case member
     case accountInfo
     case list(parent: String, page: Int, size: Int)
     case shareToken(id: String, passcode: String)
     case shareDetail(id: String, token: String, parent: String, page: Int)
+    /// `poll` is the number of times that this task was asked for before.
+    case task(id: String, poll: Int)
 
     static let sharePageSize = 50
 
@@ -35,9 +38,14 @@ enum SaveShareEndpoint: Sendable, Equatable {
             query = [("fr", "pc"), ("pr", "ucpro"), ("uc_param_str", "")]
         case let .shareDetail(id, token, parent, page):
             (parts.host, parts.path) = ("drive-pc.quark.cn", "/1/clouddrive/share/sharepage/detail")
+            // The web page asks for a folder of a share with exactly these.
             query = [("_fetch_banner", "0"), ("_fetch_share", "0"), ("_fetch_total", "1"), ("_page", String(page)),
-                     ("_size", String(Self.sharePageSize)), ("_sort", "file_type:asc,updated_at:desc"), ("fr", "pc"),
-                     ("pdir_fid", parent), ("pr", "ucpro"), ("pwd_id", id), ("stoken", token), ("uc_param_str", "")]
+                     ("_size", String(Self.sharePageSize)), ("_sort", "file_type:asc,file_name:asc"), ("fetch_relate_conversation", "0"),
+                     ("force", "0"), ("fr", "pc"), ("pdir_fid", parent), ("pr", "ucpro"), ("pwd_id", id), ("stoken", token),
+                     ("uc_param_str", ""), ("ver", "2")]
+        case let .task(id, poll):
+            (parts.host, parts.path) = ("drive-pc.quark.cn", "/1/clouddrive/task")
+            query = [("fr", "pc"), ("pr", "ucpro"), ("retry_index", String(poll)), ("task_id", id), ("uc_param_str", "")]
         }
         // `queryItems` would leave "+", ":" and "," as they are; the engine
         // escapes them, and a server may read "+" as a space.
@@ -54,6 +62,39 @@ enum SaveShareEndpoint: Sendable, Equatable {
     private static let unreserved = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
 }
 
+/// The two requests that change something in the drive; there is no third.
+/// `save` has the fields with which the web page saves single entries of a share.
+package enum SaveShareWrite: Sendable {
+    package struct Item: Sendable {
+        let id: String, token: String
+        package init(id: String, token: String) { self.id = id; self.token = token }
+    }
+    case createFolder(parent: String, name: String)
+    case save(share: String, token: String, items: [Item], destination: String)
+
+    fileprivate var url: URL? {
+        let path = if case .createFolder = self { "file" } else { "share/sharepage/save" }
+        return URL(string: "https://drive-pc.quark.cn/1/clouddrive/" + path + "?fr=pc&pr=ucpro&uc_param_str=")
+    }
+    fileprivate func body() throws -> Data {
+        struct Folder: Encodable { let pdir_fid: String, file_name: String, dir_path = "", dir_init_lock = false }
+        struct Save: Encodable {
+            let fid_list: [String], fid_token_list: [String], to_pdir_fid: String, pwd_id: String, stoken: String
+            // Everything that is saved lies at the top of the share.
+            let pdir_fid = "0", scene = "link"
+        }
+        switch self {
+        case let .createFolder(parent, name):
+            return try JSONEncoder().encode(Folder(pdir_fid: parent, file_name: SaveShareName.encodeFileName(name)))
+        case let .save(share, token, items, destination):
+            return try JSONEncoder().encode(Save(fid_list: items.map(\.id), fid_token_list: items.map(\.token), to_pdir_fid: destination,
+                                                 pwd_id: share, stoken: token))
+        }
+    }
+}
+/// A write with everything done that can fail before it is sent.
+package struct SaveShareSealedWrite: Sendable { fileprivate let request: URLRequest, body: Data }
+
 struct SaveShareHTTPAnswer: Sendable {
     let status: Int
     let setCookie: [String]
@@ -61,13 +102,14 @@ struct SaveShareHTTPAnswer: Sendable {
     let body: Data?
 }
 
-/// Sends one allow-listed read and returns its answer. Nothing that Foundation
+/// Sends one allow-listed request and returns its answer. Nothing that Foundation
 /// or the provider says about a failure leaves this type.
 ///
-/// Two repetitions happen inside the system and cannot be seen here: a GET whose
-/// connection closes without an answer, and any request, also the POST, whose
-/// HTTP/2 stream the server refuses unprocessed. They do no harm to a read. A
-/// request that writes must not go through this type without an answer to them.
+/// The system repeats some requests by itself, up to three times: a GET whose
+/// connection closes without an answer, and any request whose HTTP/2 stream the
+/// server refuses unprocessed. It also goes on with a body on a new connection if
+/// the server has offered that. That does no harm to a read, but a write goes out
+/// once only, so `sendOnce` gives the system nothing that it could repeat.
 final class SaveShareTransport: Sendable {
     private let session: URLSession
 
@@ -77,26 +119,55 @@ final class SaveShareTransport: Sendable {
     deinit { session.invalidateAndCancel() }
 
     func send(_ endpoint: SaveShareEndpoint, cookie: String, limit: Int) async throws -> SaveShareHTTPAnswer {
+        var request = try Self.request(endpoint.url, cookie: cookie)
+        if let body = try endpoint.body() {
+            request.httpMethod = "POST"
+            request.httpBody = body
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        return try await Self.answer(to: request, in: session, limit: limit)
+    }
+
+    static func seal(_ write: SaveShareWrite, cookie: String) throws -> SaveShareSealedWrite {
+        let body = try write.body()
+        var request = try request(write.url, cookie: cookie)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(String(body.count), forHTTPHeaderField: "Content-Length")
+        return SaveShareSealedWrite(request: request, body: body)
+    }
+    /// A body given as a stream can be read once; `SaveShareExchange` gives out no
+    /// second one. The connection is new, because one that was kept may already
+    /// be closed at the other end, and the write would be lost with it.
+    func sendOnce(_ write: SaveShareSealedWrite, limit: Int) async throws -> SaveShareHTTPAnswer {
+        let own = URLSession(configuration: session.configuration)
+        defer { own.invalidateAndCancel() }
+        var request = write.request
+        request.httpBodyStream = InputStream(data: write.body)
+        return try await Self.answer(to: request, in: own, limit: limit)
+    }
+
+    private static func request(_ url: URL?, cookie: String) throws -> URLRequest {
         // Foundation cuts a header value at the first character outside ASCII
         // and drops one with a line break: the request would go out with a
         // damaged sign-in, or with none.
-        guard let url = endpoint.url, cookie.utf8.allSatisfy({ (32...126).contains($0) || $0 == 9 }) else {
+        guard let url, !cookie.isEmpty, cookie.utf8.allSatisfy({ (32...126).contains($0) || $0 == 9 }) else {
             throw SaveShareFailure(.unknownCause)
         }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData)
         request.httpShouldHandleCookies = false
+        // Longer than any part of an operation, so that only those limits decide.
+        // By itself the system gives up after 60 s without data.
+        request.timeoutInterval = 120
         // One fixed profile, never changed after a refusal (ADR 0006, section 6).
         request.setValue(RuntimeConfiguration.quarkClientUserAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
         request.setValue("https://pan.quark.cn", forHTTPHeaderField: "Origin")
         request.setValue("https://pan.quark.cn/", forHTTPHeaderField: "Referer")
         request.setValue(cookie, forHTTPHeaderField: "Cookie")
-        if let body = try endpoint.body() {
-            request.httpMethod = "POST"
-            request.httpBody = body
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        }
-
+        return request
+    }
+    private static func answer(to request: URLRequest, in session: URLSession, limit: Int) async throws -> SaveShareHTTPAnswer {
         let task = session.dataTask(with: request), exchange = SaveShareExchange(task, limit: limit)
         task.delegate = exchange
         return try await withTaskCancellationHandler {
@@ -149,6 +220,20 @@ private final class SaveShareExchange: NSObject, URLSessionDataDelegate, @unchec
         // A refused redirect is delivered as an answer only after its body has ended.
         finish(response, body: Data())
         completionHandler(nil)
+    }
+
+    /// Asked only for a body that was given as a stream, and only to send it again.
+    func urlSession(_ session: URLSession, task: URLSessionTask, needNewBodyStream completionHandler: @escaping (InputStream?) -> Void) {
+        finish(.failure(SaveShareFailure(.unknownCause)))
+        completionHandler(nil)
+    }
+
+    /// After "104 Upload Resumption Supported" the system would answer each break
+    /// of the connection with another request, without asking and without end.
+    /// If the break follows at once, one may still get out; it has no body, so it
+    /// cannot be the write once more.
+    func urlSession(_ session: URLSession, task: URLSessionTask, didReceiveInformationalResponse response: HTTPURLResponse) {
+        if response.statusCode == 104 { finish(.failure(SaveShareFailure(.unknownCause))) }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,

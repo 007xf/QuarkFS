@@ -12,9 +12,12 @@ struct SaveShareStatusData: Sendable {
 /// taken together. Never log or print it.
 struct SaveShareSnapshot: Sendable {
     let generation: UInt64
+    /// Nil if it was not loaded, empty if the provider has taken all of it away.
     let cookie: String?
     let account: String?
     let cached: (ContinuousClock.Instant, SaveShareStatusData)?
+    /// How many writes had ended by then.
+    let writes: UInt64
 }
 
 public final class SaveShareCookieHolder: @unchecked Sendable {
@@ -23,6 +26,7 @@ public final class SaveShareCookieHolder: @unchecked Sendable {
     private var generation: UInt64 = 0
     private var account: String?
     private var status: (ContinuousClock.Instant, SaveShareStatusData)?
+    private var writes: UInt64 = 0
     public init() {}
     public func install(_ cookie: String) { reset(cookie.isEmpty ? nil : cookie) }
     public func clear() { reset(nil) }
@@ -32,7 +36,7 @@ public final class SaveShareCookieHolder: @unchecked Sendable {
     }
     func snapshot() -> SaveShareSnapshot {
         lock.lock(); defer { lock.unlock() }
-        return .init(generation: generation, cookie: cookie, account: account, cached: status)
+        return .init(generation: generation, cookie: cookie, account: account, cached: status, writes: writes)
     }
     func current<T>(_ g: UInt64, _ f: () throws -> T) throws -> T {
         lock.lock(); defer { lock.unlock() }
@@ -43,9 +47,12 @@ public final class SaveShareCookieHolder: @unchecked Sendable {
     func store(account id: String, generation g: UInt64) throws {
         try current(g) { account = id }
     }
-    func store(status s: SaveShareStatusData, at time: ContinuousClock.Instant, generation g: UInt64) throws {
-        try current(g) { status = (time, s) }
+    /// Not if a write has ended since the snapshot, because it has changed the free space.
+    func store(status s: SaveShareStatusData, at time: ContinuousClock.Instant, for snapshot: SaveShareSnapshot) throws {
+        try current(snapshot.generation) { if writes == snapshot.writes { status = (time, s) } }
     }
+    /// Also if it belongs to an earlier sign-in, which may be of the same account.
+    func writeEnded() { lock.withLock { status = nil; writes &+= 1 } }
     func merge(_ headers: [String], generation g: UInt64) {
         try? current(g) {
             guard let current = cookie else { return }
@@ -86,10 +93,12 @@ enum SaveShareAccount {
             return data
         }
     }
-    static func derive(_ raw: String, at url: URL) throws -> String {
+    static func derive(_ raw: String, at url: URL) throws -> String { "acct_" + (try mac("account-id", raw, at: url).prefix(32)) }
+    /// Each purpose has a key of its own, derived from the secret of this installation.
+    static func mac(_ purpose: String, _ text: String, at url: URL) throws -> String {
         let secret = try key(at: url)
-        let sub = HMAC<SHA256>.authenticationCode(for: Data("account-id".utf8), using: SymmetricKey(data: secret))
-        let mac = HMAC<SHA256>.authenticationCode(for: Data(raw.utf8), using: SymmetricKey(data: Data(sub)))
-        return "acct_" + mac.prefix(16).map { String(format: "%02x", $0) }.joined()
+        let sub = HMAC<SHA256>.authenticationCode(for: Data(purpose.utf8), using: SymmetricKey(data: secret))
+        let mac = HMAC<SHA256>.authenticationCode(for: Data(text.utf8), using: SymmetricKey(data: Data(sub)))
+        return mac.map { String(format: "%02x", $0) }.joined()
     }
 }

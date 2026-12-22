@@ -108,19 +108,28 @@ private func checkGrant() async throws {
     for bad in ["{}", #"{"stoken":""}"#, #"{"stoken":null}"#, #"{"stoken":1}"#] {
         try await expectUnknown("no share token: " + bad) { _ = try SaveShareInspectAnswer.grant(object(bad)) }
     }
-    func refusal(_ status: Int?, _ code: Int?, passcode: Bool, _ kind: SaveShareErrorKind = .unknownCause) -> SaveShareFailure {
+    /// `passcode` is nil for the listing, which is not asked with one.
+    func refusal(_ status: Int?, _ code: Int?, passcode: Bool?, _ kind: SaveShareErrorKind = .unknownCause) -> SaveShareFailure {
         SaveShareInspectAnswer.refusal(SaveShareFailure(kind, httpStatus: status, providerCode: code), passcodeGiven: passcode)
     }
-    for status in [200, 299, 400, 404, 499] {
-        let known = refusal(status, 41008, passcode: false)
-        try expect(known.kind == .passcodeRequired && known.httpStatus == nil && known.providerCode == nil && known.reason == nil, "a passcode is required: \(status)")
+    // Measured: 41007 and 41008 come with HTTP 200, the others with HTTP 404.
+    var known: [(Int, Bool?, SaveShareErrorKind)] = [(41008, false, .passcodeRequired), (41007, true, .passcodeWrong)]
+    for code in [41006, 41010, 41012] { for passcode in [nil, false, true] { known.append((code, passcode, .linkInvalid)) } }
+    for (code, passcode, kind) in known {
+        for status in [200, 299, 400, 404, 499] {
+            let failure = refusal(status, code, passcode: passcode)
+            try expect(failure.kind == kind && failure.httpStatus == nil && failure.providerCode == nil && failure.reason == nil, "\(code) with HTTP \(status) is \(kind)")
+        }
+        for status in [199, 302, 500] {
+            let same = refusal(status, code, passcode: passcode)
+            try expect(same.kind == .unknownCause && same.httpStatus == status && same.providerCode == code, "\(code) with HTTP \(status) is not explained")
+        }
+        try expect(refusal(nil, code, passcode: passcode).kind == .unknownCause && refusal(401, code, passcode: passcode, .notSignedIn).kind == .notSignedIn, "\(code) without a status, or without a sign-in")
     }
-    for (status, code, passcode) in [(200, 41008, true), (404, 41008, true), (199, 41008, false), (302, 41008, false), (500, 41008, false), (404, 41009, false), (404, 41007, false)] {
-        let same = refusal(status, code, passcode: passcode)
-        try expect(same.kind == .unknownCause && same.httpStatus == status && same.providerCode == code, "another refusal stays as it is: \(status) \(code) \(passcode)")
+    for (code, passcode) in [(41008, true), (41008, nil), (41007, false), (41007, nil), (41009, true), (41009, false), (41011, nil), (41013, nil), (nil, false)] as [(Int?, Bool?)] {
+        let same = refusal(404, code, passcode: passcode)
+        try expect(same.kind == .unknownCause && same.httpStatus == 404 && same.providerCode == code, "another refusal stays as it is: \(code as Int?) \(passcode as Bool?)")
     }
-    try expect(refusal(nil, 41008, passcode: false).kind == .unknownCause && refusal(404, nil, passcode: false).kind == .unknownCause, "half a refusal")
-    try expect(refusal(401, 41008, passcode: false, .notSignedIn).kind == .notSignedIn, "a sign-in that is refused stays that")
 }
 
 private func checkExample() async throws {
@@ -181,6 +190,17 @@ private func checkTopLevel() async throws {
         try expect(answer.number("topLevelItemCount") == Int64(count) && answer.truncated == false, "\(count) entries at the top")
         try expect(answer["saveable"] as? Bool == (reason == nil) && answer["notSaveableReason"] as? String == reason, "whether \(count) entries can be saved")
     }
+    // The user's own share, whatever is in it; only the share itself says so, and only with this number.
+    func owned(_ value: String, _ entries: [String]) -> String { page(entries).replacingOccurrences(of: #""list""#, with: #""is_owner":\#(value),"list""#) }
+    for count in [0, 1, 101] {
+        let entries = files(count), pages = (0...count / 50).map { owned("1", Array(entries.dropFirst($0 * 50).prefix(50))) }
+        let mine = try await Share([Share.root: pages]).answer()
+        try expect(mine["saveable"] as? Bool == false && mine["notSaveableReason"] as? String == "own_share" && mine.number("topLevelItemCount") == Int64(count), "a share of one's own with \(count) entries")
+    }
+    for other in ["0", "2", "null", "true", #""1""#] {
+        let foreign = try await Share([Share.root: [owned(other, files(1))]]).answer()
+        try expect(foreign["saveable"] as? Bool == true && foreign["notSaveableReason"] == nil, "not one's own share: " + other)
+    }
     let deep = try await Share([Share.root: [page([folder("a", "电影")])], "a": [page(Array(files(50))), page(files(50)), page(files(1))]]).answer()
     try expect(deep["saveable"] as? Bool == true && deep.number("topLevelItemCount") == 1 && deep.number("fileCount") == 101, "only the top level counts for saving")
 
@@ -220,15 +240,26 @@ private func checkPages() async throws {
     try expect(once == 50 && repeated.truncated == false && repeated.items.count == 51, "a page that is sent twice counts once")
     let moved = files(60)
     let (each, shifted) = try await calls([page(Array(moved.prefix(50))), page(Array(moved.suffix(11)))])
-    try expect(each == 60 && shifted.truncated == false, "an entry on two pages counts once")
+    try expect(each == 60 && shifted.truncated == true, "an entry on two pages counts once, and stands where another one may have been")
+    let (all, certain) = try await calls([page(Array(moved.prefix(50)), total: 60), page(Array(moved.suffix(11)), total: 60)])
+    try expect(all == 60 && certain.truncated == false, "unless the total says that none is missing")
     let short = files(40)
     let (behind, late) = try await calls([page(Array(short[0..<20]), total: 40), page(Array(short[15..<35]), total: 40), page(Array(short[35..<40]), total: 40)])
     try expect(behind == 40 && late.truncated == false, "repeated entries do not count towards the total")
     let long = files(104)
     let (hidden, full) = try await calls([page(Array(long[0..<50])), page(Array(long[49..<99])), page(Array(long[99..<104]))])
-    try expect(hidden == 104 && full.truncated == false, "a page is full even if one of its entries is not new")
+    try expect(hidden == 104 && full.truncated == true, "a page is full even if one of its entries is not new")
+    let (lone, again) = try await calls([page(same), page(same)])
+    try expect(lone == 50 && again.truncated == true, "the same page again, without a total")
     let (fewer, fallen) = try await calls([page(files(20), total: 45), page(files(20), total: 40)])
     try expect(fewer == 40 && fallen.truncated == false, "the latest total counts")
+    // Entry 51 is never shown, and a total that is too small does not say so.
+    let (seen, low) = try await calls([page(Array(moved[0..<50]), total: 50), page([moved[49]] + moved[51..<60], total: 10)])
+    try expect(seen == 59 && low.truncated == true, "after a repetition only the exact total says that none is missing")
+    let (halved, silent) = try await calls([page(same, total: 60), page([])])
+    try expect(halved == 50 && silent.truncated == true, "a total stays known if a later page has none")
+    let (steady, read) = try await calls([page(files(20), total: 45), page(files(20)), page(files(5))])
+    try expect(steady == 45 && read.truncated == false, "and says that the next page is needed")
     let nameless = (0..<2).map { _ in file("时轨之门.mkv", id: "") }
     let (both, _) = try await calls([page(nameless)])
     try expect(both == 2, "entries without an ID are not the same entry")
@@ -286,7 +317,7 @@ private func checkLimits() async throws {
     try expect(unnamed.counts == [1, 498, 2, 498, 9] && unnamed.truncated == true, "an entry without a path counts for the limit")
     let many = files(450), again = Share([
         Share.root: [page([folder("a", "电影")] + files(49)), page([])],
-        "a": stride(from: 0, to: 450, by: 50).map { page(Array(many[$0..<$0 + 50])) } + [page(Array(many[400..<450]))],
+        "a": stride(from: 0, to: 450, by: 50).map { page(Array(many[$0..<$0 + 50]), total: 450) } + [page(Array(many[400..<450]), total: 450)],
     ])
     let repeated = try await again.answer()
     try expect(repeated.items.count == 500 && repeated.truncated == false, "a repeated entry is not the 501st")

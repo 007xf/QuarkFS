@@ -18,9 +18,10 @@ func runSaveShareSocketChecks() throws {
     limits.readRate = 2000
     let fixed = limits
     func makeOwner(_ app: AppPaths = ap) throws -> SaveShareChannelOwner {
+        let files = SaveShareTestFiles(SaveShareChannelPaths(app).support, fixed)
         let processor = SaveShareProcessor(holder: holder, provider: SaveShareProviderClient(offline: { try await mock.response($0) }),
-                                           saltFile: SaveShareChannelPaths(app).salt, credentialPresent: { true },
-                                           webDAVRunning: { false }, appVersion: { mock.version() }, limits: fixed)
+                                           saltFile: files.salt, journal: files.journal, records: files.records, credentialPresent: { true },
+                                           webDAVRunning: { false }, refreshWebDAV: { false }, appVersion: { mock.version() }, limits: fixed)
         return try SaveShareChannelOwner(paths: app, processor: processor, appVersion: { "fixture" }, limits: fixed)
     }
     func token() throws -> String {

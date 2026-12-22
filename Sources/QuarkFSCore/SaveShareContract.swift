@@ -1,6 +1,6 @@
 import Foundation
 
-/// Wire sizes and timings for the read operations. Times are in seconds.
+/// Wire sizes, timings and rates. Times are in seconds.
 public struct SaveShareLimits: Sendable {
     public var maxConnections = 4
     public var maxRequestBytes = 65_536
@@ -19,6 +19,22 @@ public struct SaveShareLimits: Sendable {
     /// How far `inspect_share` reads. Entries at the top of the share have depth 1.
     public var inspectDepth = 8, inspectPages = 20, inspectItems = 500
     public var inspectTopLevelItems = 100
+    /// Dispatches of each write, and refreshes, in one window.
+    public var saveRate = 6, folderRate = 12, writeWindow: TimeInterval = 60
+    public var refreshRate = 10, refreshWindow: TimeInterval = 60
+    /// The parts of a write: before it is sent, until it is confirmed, and for
+    /// a save the listing of what is new. What one part leaves over is lost.
+    public var folderCheckTimeout: TimeInterval = 10, folderSendTimeout: TimeInterval = 10
+    public var saveCheckTimeout: TimeInterval = 30, saveSendTimeout: TimeInterval = 90, saveListTimeout: TimeInterval = 30
+    /// Between two questions whether something has happened, and how many in a row may fail.
+    public var pollInterval: TimeInterval = 0.5, pollFailures = 3
+    /// How far a folder of the drive is looked for, and how many pages of any one folder are read before a write.
+    public var pathDepth = 16, pathPages = 20, folderPages = 10
+    /// How far `save_share` lists what is new. The saved entries themselves have depth 1.
+    public var savedDepth = 8, savedPages = 20, savedFiles = 500
+    /// Entries leave the journal by age only; when it is full, writes wait.
+    public var journalBytes = 1_048_576, journalAge: TimeInterval = 86_400
+    public var recordBytes = 262_144
     public init() {}
 }
 
@@ -31,18 +47,30 @@ public enum SaveShareErrorKind: String, Codable, Sendable, CaseIterable {
     case rateLimited = "rate_limited", busy, outcomeUnknown = "outcome_unknown", unknownCause = "unknown_cause"
 }
 
-package enum SaveShareField: String, Encodable { case requestId, protocolVersion, op, params, parentFolderId, expectedAccountId, page, pageSize, shareUrl, passcode }
-package enum SaveShareReason: String, Encodable { case identityUnavailable = "identity_unavailable", credentialUnavailable = "credential_unavailable", timeout }
+package enum SaveShareField: String, Encodable {
+    case requestId, protocolVersion, op, params, parentFolderId, expectedAccountId, page, pageSize, shareUrl, passcode
+    case idempotencyKey, parentFolderPath, name, destinationFolderId, destinationFolderPath, expectedTopLevelItemCount
+}
+package enum SaveShareReason: String, Encodable {
+    case identityUnavailable = "identity_unavailable", credentialUnavailable = "credential_unavailable", timeout
+    case journalCorrupt = "journal_corrupt", alreadyExecutedBeforeRestart = "already_executed_before_restart"
+    case transportLost = "transport_lost", taskTimeout = "task_timeout"
+    case unrecognizedProviderResponse = "unrecognized_provider_response", providerErrorAfterDispatch = "provider_error_after_dispatch"
+    case notFound = "not_found", idMismatch = "id_mismatch", ambiguousName = "ambiguous_name", notResolvedWithinLimits = "not_resolved_within_limits"
+    case emptyShare = "empty_share", tooManyTopLevelItems = "too_many_top_level_items", changedSinceInspection = "changed_since_inspection"
+    case ownShare = "own_share", nameConflict = "name_conflict", collisionCheckIncomplete = "collision_check_incomplete"
+}
 package struct SaveShareFailure: Error, Encodable {
     package let kind: SaveShareErrorKind
     package let httpStatus: Int?
     package let providerCode: Int?
     package let retryAfterSeconds: Int?
     package let reason: SaveShareReason?
+    package let requiredBytes: Int64?, freeBytes: Int64?
     package init(_ kind: SaveShareErrorKind, httpStatus: Int? = nil, providerCode: Int? = nil,
-         retryAfterSeconds: Int? = nil, reason: SaveShareReason? = nil) {
+         retryAfterSeconds: Int? = nil, reason: SaveShareReason? = nil, requiredBytes: Int64? = nil, freeBytes: Int64? = nil) {
         self.kind = kind; self.httpStatus = httpStatus; self.providerCode = providerCode
-        self.retryAfterSeconds = retryAfterSeconds; self.reason = reason
+        self.retryAfterSeconds = retryAfterSeconds; self.reason = reason; self.requiredBytes = requiredBytes; self.freeBytes = freeBytes
     }
 }
 
@@ -55,6 +83,7 @@ public enum SaveShareWire {
         let providerCode: Int?
         let retryAfterSeconds: Int?
         let reason: SaveShareReason?
+        let requiredBytes: Int64?, freeBytes: Int64?
     }
     private struct FailureEnvelope: Encodable {
         let protocolVersion = 1, ok = false
@@ -68,8 +97,11 @@ public enum SaveShareWire {
         failure(SaveShareFailure(kind), requestId: requestId)
     }
     static func failure(_ e: SaveShareFailure, requestId: String, field: SaveShareField? = nil) -> Data {
+        // The other kinds say all there is to say; numbers of the provider only explain an open question.
+        let isOpen = e.kind == .unknownCause || e.kind == .outcomeUnknown
         let body = ErrorBody(kind: e.kind, field: field, supportedProtocolVersions: e.kind == .versionNotSupported ? [1] : nil,
-                             httpStatus: e.httpStatus, providerCode: e.providerCode, retryAfterSeconds: e.retryAfterSeconds, reason: e.reason)
+                             httpStatus: isOpen ? e.httpStatus : nil, providerCode: isOpen ? e.providerCode : nil, retryAfterSeconds: e.retryAfterSeconds, reason: e.reason,
+                             requiredBytes: e.requiredBytes, freeBytes: e.freeBytes)
         // This envelope contains only bounded strings, booleans and integers.
         return (try? JSONEncoder().encode(FailureEnvelope(requestId: requestId, error: body))) ?? Data()
     }
@@ -108,6 +140,11 @@ struct SaveShareParsedRequest: Sendable {
         object = fields
         if let id = fields?["requestId"]?.string, SaveShareWire.identifier(id) { echoID = id }
         else { echoID = "" }
+    }
+    /// Which of the two writes it asks for, if any.
+    var writeOp: SaveShareWriteOp? {
+        guard let name = object?["op"]?.string else { return nil }
+        return SaveShareWriteOp.allCases.first { $0.rawValue.utf8.elementsEqual(name.utf8) }
     }
 }
 

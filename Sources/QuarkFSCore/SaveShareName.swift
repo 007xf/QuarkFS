@@ -148,6 +148,71 @@ public enum SaveShareName {
         return String(result)
     }
 
+    /// The same text for all names that some system may take for the same, in
+    /// any case and any Unicode form (strings are compared without regard to that).
+    /// The first step is for the capital ß, which would only become a small one.
+    static func loose(_ name: String) -> String { name.precomposedStringWithCanonicalMapping.lowercased().uppercased().lowercased() }
+
+    /// The form in which the engine sends a name, and reads it back as the same or as an equal one.
+    package static func encodeFileName(_ name: String) -> String {
+        var s = standard(name.unicodeScalars.map(\.value))[...]
+        switch Array(s) {
+        case [46]: return text([dot])
+        case [46,46]: return text([dot,dot])
+        case [dot]: return text([quote,dot])
+        case [dot,dot]: return text([quote,dot,quote,dot])
+        default: break
+        }
+        var start = [UInt32](), end = [UInt32]()
+        switch s.first {
+        case 32: start = [edgeSpace]
+        case 126: start = [0xFF5E]
+        case let c? where c == edgeSpace || c == 0xFF5E: start = [quote,c]
+        default: break
+        }
+        if !start.isEmpty { s.removeFirst() }
+        switch s.last {
+        case 32: end = [edgeSpace]
+        case 46: end = [dot]
+        case let c? where c == edgeSpace || c == dot: end = [quote,c]
+        default: break
+        }
+        if !end.isEmpty { s.removeLast() }
+        let middle = s.flatMap { c -> [UInt32] in
+            if c == quote || fromBackend(c) != nil { return [quote,c] }
+            if c <= 31 { return [c+0x2400] }
+            if c == 127 { return [0x2421] }
+            return [wide.contains(c+0xFEE0) ? c+0xFEE0 : c]
+        }
+        // Also if a combining mark follows, which makes one character of both.
+        return text(start+middle+end).replacingOccurrences(of: "&", with: "&amp;", options: .literal)
+            .replacingOccurrences(of: "'", with: "&#39;", options: .literal)
+    }
+    private static func text(_ s: [UInt32]) -> String {
+        var view = String.UnicodeScalarView()
+        view.append(contentsOf: s.compactMap(Unicode.Scalar.init))
+        return String(view)
+    }
+    /// What a name in the form that `decodeFileName` returns stands for.
+    private static func standard(_ s: [UInt32]) -> [UInt32] {
+        switch s {
+        case [dot]: return [46]
+        case [dot,dot]: return [46,46]
+        case [quote,dot]: return [dot]
+        case [quote,dot,quote,dot]: return [dot,dot]
+        default: break
+        }
+        func own(_ c: UInt32) -> UInt32? {
+            (0x2400...0x241F).contains(c) ? c-0x2400 : c == 0x2421 ? 127 : c == 0xFF0F ? 47 : nil
+        }
+        var out = [UInt32](), i = 0
+        while i < s.count {
+            if s[i] == quote, i+1 < s.count, s[i+1] == quote || own(s[i+1]) != nil { out.append(s[i+1]); i += 2; continue }
+            out.append(own(s[i]) ?? s[i]); i += 1
+        }
+        return out
+    }
+
     public static func isPathSegment(_ s: String) -> Bool {
         let bytes = Array(s.utf8)
         guard !bytes.isEmpty, bytes.count <= 2048, bytes != [46], bytes != [46,46],

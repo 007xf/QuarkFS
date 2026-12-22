@@ -3,7 +3,7 @@ import Foundation
 import Security
 
 public struct SaveShareChannelPaths: Sendable {
-    public let support, runtime, channel, credential, socket, salt: URL
+    public let support, runtime, channel, credential, socket, salt, journal, records: URL
     public init(_ paths: AppPaths) {
         support = paths.supportDirectory
         runtime = paths.runtimeDirectory
@@ -11,6 +11,8 @@ public struct SaveShareChannelPaths: Sendable {
         credential = runtime.appendingPathComponent("SaveShare-credential.json")
         socket = runtime.appendingPathComponent("save.sock")
         salt = support.appendingPathComponent("SaveShare-Salt.json")
+        journal = support.appendingPathComponent("SaveShare-Journal.json")
+        records = support.appendingPathComponent("SaveShare-Records.jsonl")
     }
 }
 

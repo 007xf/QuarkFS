@@ -71,9 +71,10 @@ private final class CoreRig {
     let salt: URL
     init(_ dir:URL, state:FixtureState = FixtureState(), limits:SaveShareLimits = .init()) {
         self.state = state
-        salt = dir.appendingPathComponent("SaveShare-Salt.json")
-        processor = SaveShareProcessor(holder:holder,provider:.init(offline:{try await state.call($0)}),saltFile:salt,
-              credentialPresent:{try state.presence()},webDAVRunning:{state.webDAV()},appVersion:{state.appVersion()},limits:limits,now:{state.now()})
+        let files = SaveShareTestFiles(dir,limits)
+        salt = files.salt
+        processor = SaveShareProcessor(holder:holder,provider:.init(offline:{try await state.call($0)}),saltFile:salt,journal:files.journal,records:files.records,
+              credentialPresent:{try state.presence()},webDAVRunning:{state.webDAV()},refreshWebDAV:{false},appVersion:{state.appVersion()},limits:limits,now:{state.now()})
         holder.install("fixture-cookie=not-real")
     }
     func raw(_ text:String, session:SaveShareSession?=nil) async -> Data {
@@ -89,7 +90,7 @@ private func checkNames() throws {
     struct Fixture:Decodable {
         struct Vector:Decodable { let input:String, out:String?, entity:Bool?, invalidUTF8:Bool?
             enum CodingKeys:String,CodingKey { case input="in",out,entity,invalidUTF8 } }
-        let legacyEntities:[String:UInt32]; let decode:[Vector]
+        let legacyEntities:[String:UInt32]; let decode:[Vector], encode:[Vector]
     }
     let root = URL(fileURLWithPath:#filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
     let file = root.appendingPathComponent("Tests/QuarkFSCoreTests/ProviderNameVectors.json")
@@ -100,6 +101,10 @@ private func checkNames() throws {
         let expected = v.entity == true || v.invalidUTF8 == true ? nil : v.out
         let actual = SaveShareName.decodeFileName(v.input)
         try expect(actual.map { Array($0.utf8) } == expected.map { Array($0.utf8) },"engine name vector \(i)")
+    }
+    try expect(fixture.encode.count == 683,"encoding vector count")
+    for (i,v) in fixture.encode.enumerated() {
+        try expect(Array(SaveShareName.encodeFileName(v.input).utf8) == Array((v.out ?? "").utf8),"engine name encoding vector \(i)")
     }
     for s in ["","..",".","a/b","a\\b","a\u{200B}b","\u{FEFF}电影","a%5C","a%2e","%00","a%25","%2F","a\u{7F}"] {
         try expect(!SaveShareName.isPathSegment(s),"invalid logical segment")
@@ -125,7 +130,7 @@ private func checkWire(_ rig: CoreRig) async throws {
     for token in ["null","42","\"wrong\"","true","{}"] {
         try kind(await r.raw("{\"requestId\":\"r\",\"protocolVersion\":1,\"token\":\(token),\"op\":\"wrong\"}"),"unauthorized")
     }
-    for op in ["save_share","create_folder","refresh_cache","unknown"] {
+    for op in ["","save","unknown"] {
         try kind(try await r.call(op),"invalid_request",("field","op"))
     }
     for (k, value) in [("page","true"),("page","1e0"),("page","1.0"),("page","0"),("page","101"),
@@ -569,6 +574,11 @@ private func checkReadContract(_ dir: URL) async throws {
                [4,65_536,2_097_152,4_194_304,2,30], "wire size, concurrency and rate defaults")
     try expect([l.readWindow,l.statusCache,l.frameTimeout,l.idleTimeout,l.writeTimeout,l.statusTimeout,l.listTimeout] ==
                [60,5,5,60,10,15,20], "time defaults")
+    try expect([l.inspectTimeout,l.folderCheckTimeout,l.folderSendTimeout,l.saveCheckTimeout,l.saveSendTimeout,l.saveListTimeout,l.pollInterval,l.writeWindow,
+                l.refreshWindow,l.journalAge] == [30,10,10,30,90,30,0.5,60,60,86_400], "time defaults of the later operations")
+    try expect([l.inspectDepth,l.inspectPages,l.inspectItems,l.inspectTopLevelItems,l.saveRate,l.folderRate,l.refreshRate,l.pollFailures,l.pathDepth,l.pathPages,
+                l.folderPages,l.savedDepth,l.savedPages,l.savedFiles,l.journalBytes,l.recordBytes] ==
+               [8,20,500,100,6,12,10,3,16,20,10,8,20,500,1_048_576,262_144], "counts and sizes of the later operations")
     let r = CoreRig(dir)
     _ = try result(await r.raw(#"{"protocolVersion":1,"requestId":"r","token":"\#(fixtureToken)","op":"list_folders"}"#))
     try expect(r.state.seen() == [.accountInfo,.list(parent:"0",page:1,size:100)], "omitted params: list defaults")
@@ -610,5 +620,5 @@ func runSaveShareCoreChecks() async throws {
     try await checkByteKeys(dir); try await checkLateGeneration(dir); try await checkAccountStoreGeneration()
     try await checkAccountSwitch(dir)
     try await checkReturnDeadlines(dir); try await checkReadContract(dir)
-    print("Save-share core passed: 2747 engine vectors, 106 entities, wire order, offline provider, cookie generations, account ID, read rate and cancellation.")
+    print("Save-share core passed: 3430 engine vectors, 106 entities, wire order, offline provider, cookie generations, account ID, read rate and cancellation.")
 }

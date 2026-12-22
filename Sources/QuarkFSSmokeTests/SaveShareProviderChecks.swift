@@ -6,14 +6,6 @@ struct ProviderCheck: Error, CustomStringConvertible {
     init(_ description: String) { self.description = description }
 }
 private func expect(_ ok: Bool, _ label: String) throws { if !ok { throw ProviderCheck(label) } }
-private func eventually(_ condition: () -> Bool) async -> Bool {
-    let end = ContinuousClock.now.advanced(by: .seconds(2))
-    while !condition() {
-        if ContinuousClock.now >= end { return false }
-        try? await Task.sleep(for: .milliseconds(5))
-    }
-    return true
-}
 
 private let memberBody = #"{"code":0,"status":200,"data":{"total_capacity":90,"use_capacity":20}}"#
 private let accountBody = #"{"success":true,"code":"OK","msg":"","data":{"user_id":"sample-user"}}"#
@@ -39,6 +31,17 @@ private func json(_ text: String, _ status: Int = 200, setCookie: [String] = [])
     case let .list(parent, _, _): json(listBody("in_" + parent))
     case .shareToken: json(tokenBody)
     case .shareDetail: json(shareBody)
+    case .task, .createFolder, .save: json("{}", 500)
+    }
+}
+
+/// The files of one support directory, as an app start opens them.
+struct SaveShareTestFiles {
+    let salt: URL, journal: SaveShareJournal, records: SaveShareRecords
+    init(_ folder: URL, _ limits: SaveShareLimits = .init(), now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }, wall: @escaping @Sendable () -> Date = { Date() }) {
+        salt = folder.appendingPathComponent("SaveShare-Salt.json")
+        records = SaveShareRecords(file: folder.appendingPathComponent("SaveShare-Records.jsonl"), limits: limits)
+        journal = SaveShareJournal(file: folder.appendingPathComponent("SaveShare-Journal.json"), records: records, limits: limits, now: now, wall: wall)
     }
 }
 
@@ -49,18 +52,24 @@ final class ProviderRig {
     static let token = String(repeating: "T", count: 43), cookie = "session=first; other=kept"
     let holder = SaveShareCookieHolder(), session = SaveShareSession(token: token)
     let stub: SaveShareStub, processor: SaveShareProcessor, directory: URL
+    /// Whether the Keychain has a sign-in, which is not asked of the holder.
+    final class Credential: @unchecked Sendable { var isPresent: () throws -> Bool = { true } }
+    let credential = Credential()
 
-    init(_ base: URL, limits adjust: (inout SaveShareLimits) -> Void = { _ in }, now: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
-         _ answer: @escaping SaveShareStub.Answer) throws {
-        directory = base.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    /// With the directory of an earlier rig this one is the next launch.
+    init(_ base: URL, at earlier: URL? = nil, limits adjust: (inout SaveShareLimits) -> Void = { _ in }, running: @escaping @Sendable () -> Bool = { false },
+         refresh: @escaping @Sendable () -> Bool = { false }, now: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
+         wall: @escaping @Sendable () -> Date = { Date() }, _ answer: @escaping SaveShareStub.Answer) throws {
+        directory = earlier ?? base.appendingPathComponent(UUID().uuidString)
+        if earlier == nil { try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]) }
         var limits = SaveShareLimits()
         limits.statusCache = 0
         adjust(&limits)
         stub = SaveShareStub(answer)
+        let files = SaveShareTestFiles(directory, limits, now: now, wall: wall)
         processor = SaveShareProcessor(holder: holder, provider: SaveShareProviderClient(configuration: stub.configuration),
-                                       saltFile: directory.appendingPathComponent("SaveShare-Salt.json"), credentialPresent: { true },
-                                       webDAVRunning: { false }, appVersion: { "fixture" }, limits: limits, now: now)
+                                       saltFile: files.salt, journal: files.journal, records: files.records,
+                                       credentialPresent: { [credential] in try credential.isPresent() }, webDAVRunning: running, refreshWebDAV: refresh, appVersion: { "fixture" }, limits: limits, now: now)
         holder.install(Self.cookie)
     }
     func call(_ op: String, _ params: [String: Any] = [:]) async throws -> Reply {
@@ -154,10 +163,16 @@ private func checkShareTokenOnce(_ base: URL) async throws {
     try expect(await eventually { off.stub.interruptions == 1 }, "switch-off ends the token request")
 }
 
-private func isHardened(_ own: URLSessionConfiguration) -> Bool {
+func isHardened(_ own: URLSessionConfiguration) -> Bool {
     own.httpCookieStorage == nil && !own.httpShouldSetCookies && own.httpCookieAcceptPolicy == .never && own.urlCache == nil
         && own.urlCredentialStorage == nil && own.httpAdditionalHeaders == nil && !own.waitsForConnectivity
-        && own.requestCachePolicy == .reloadIgnoringLocalAndRemoteCacheData
+        && own.requestCachePolicy == .reloadIgnoringLocalAndRemoteCacheData && hasUsualLimits(own)
+}
+/// A slow write that is given up is one whose outcome nobody knows.
+private func hasUsualLimits(_ own: URLSessionConfiguration) -> Bool {
+    let usual = URLSessionConfiguration.ephemeral
+    return own.timeoutIntervalForRequest == usual.timeoutIntervalForRequest && own.timeoutIntervalForResource == usual.timeoutIntervalForResource
+        && own.allowsExpensiveNetworkAccess && own.allowsConstrainedNetworkAccess && own.allowsCellularAccess
 }
 private func checkConfiguration(_: URL) async throws {
     let given = SaveShareStub({ healthy($0) }).configuration
@@ -301,8 +316,9 @@ private func checkEarlyCancellation(_ base: URL) async throws {
         var limits = SaveShareLimits(); limits.statusTimeout = 1
         let holder = SaveShareCookieHolder(), session = SaveShareSession(token: ProviderRig.token)
         let own = SaveShareProviderClient(configuration: stub.configuration)
-        let processor = SaveShareProcessor(holder: holder, provider: own, saltFile: base.appendingPathComponent("early"), credentialPresent: { true },
-                                           webDAVRunning: { false }, appVersion: { "fixture" }, limits: limits,
+        let files = SaveShareTestFiles(base)
+        let processor = SaveShareProcessor(holder: holder, provider: own, saltFile: files.salt, journal: files.journal, records: files.records, credentialPresent: { true },
+                                           webDAVRunning: { false }, refreshWebDAV: { false }, appVersion: { "fixture" }, limits: limits,
                                            // The rate limit asks for the time right before the request.
                                            now: { withUnsafeCurrentTask { $0?.cancel() }; return .now })
         client = own
@@ -381,6 +397,16 @@ private func checkRefusals(_ base: URL) async throws {
             try expect(rig.stub.endpoints == sent, "a refused share request is final: " + label)
         }
     }
+    // The provider can also take the whole sign-in away.
+    let ended = ["session", "other"].map { $0 + "=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/" }
+    let rig = try ProviderRig(base, limits: { $0.statusCache = 0 }) { _ in json("{}", 401, setCookie: ended) }
+    for count in 1...2 {
+        let reply = try await rig.call("status")
+        try expect(reply.ok && reply.result["signedIn"] as? Bool == false, "signed out, however often one asks: \(count), \(reply)")
+    }
+    try expect(try await rig.call("list_folders").fails("not_signed_in", [:]), "no sign-in, no folders")
+    try expect(try await rig.call("inspect_share", shareRequest).fails("not_signed_in", [:]), "no sign-in, no share")
+    try expect(rig.stub.endpoints == [.member], "nothing is asked without a cookie")
 }
 
 private func checkFailures(_ base: URL) async throws {
@@ -425,8 +451,9 @@ private func checkRelease(_ base: URL) async throws {
             let configuration = rig.stub.configuration.copy() as! URLSessionConfiguration
             configuration.connectionProxyDictionary = [mark: 1]
             let own = SaveShareProviderClient(configuration: configuration)
-            let processor = SaveShareProcessor(holder: rig.holder, provider: own, saltFile: base.appendingPathComponent("release-" + UUID().uuidString),
-                                               credentialPresent: { true }, webDAVRunning: { false }, appVersion: { "fixture" }, limits: { var l = SaveShareLimits(); l.statusTimeout = 0.5; return l }())
+            let files = SaveShareTestFiles(rig.directory)
+            let processor = SaveShareProcessor(holder: rig.holder, provider: own, saltFile: files.salt, journal: files.journal, records: files.records,
+                                               credentialPresent: { true }, webDAVRunning: { false }, refreshWebDAV: { false }, appVersion: { "fixture" }, limits: { var l = SaveShareLimits(); l.statusTimeout = 0.5; return l }())
             client = own
             let request: [String: Any] = ["protocolVersion": 1, "requestId": "r", "token": ProviderRig.token, "op": "status"]
             rig.holder.install(ProviderRig.cookie)
@@ -453,7 +480,7 @@ func runSaveShareProviderChecks() async throws {
     for (name, check) in groups {
         do { try await check(base) } catch { failures.append("\(name): \(error)") }
     }
-    if SaveShareStub.strayRequests != 0 { failures.append("a request was not one of the five allowed reads") }
+    if SaveShareStub.strayRequests != 0 { failures.append("a request was not one of the allowed ones") }
     guard failures.isEmpty else { throw ProviderCheck("save-share provider: " + failures.joined(separator: "\n      ")) }
     print("PASS: \(groups.count) save-share provider transport groups (addresses, headers, redirects, challenges, limits, cancellation, cookies)")
 }

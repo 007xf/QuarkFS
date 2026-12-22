@@ -12,6 +12,9 @@ final class SaveShareSocketLoop: @unchecked Sendable {
         var deadline: Double?, phase: Phase = .reading, input = Data(), expected: Int?
         var output = Data(), offset = 0, closeAfterWrite = false, disabled = false
         var requestId = "", op: Task<Void, Never>?
+        /// Such an answer is never replaced: what was sent has happened, whatever
+        /// becomes of the switch. A write that was not sent says so itself, at once.
+        var isWrite = false
         init(_ fd: Int32, _ session: SaveShareSession, _ deadline: Double, rejected: Bool) {
             self.fd = fd; self.session = session; self.deadline = deadline; self.rejected = rejected
         }
@@ -77,12 +80,13 @@ final class SaveShareSocketLoop: @unchecked Sendable {
             case .reading:
                 if c.input.isEmpty { drop(c) } else { c.closeAfterWrite = true }
             case .processing:
+                if c.isWrite { continue }
                 c.op?.cancel()
                 c.op = nil
                 writeResponse(SaveShareWire.error(.entryDisabled, requestId: c.requestId), to: c, thenClose: true)
             case .writing:
                 // Bytes already written belong to the completed operation; don't splice two frames.
-                if c.offset == 0 {
+                if c.offset == 0, !c.isWrite {
                     writeResponse(SaveShareWire.error(.entryDisabled, requestId: c.requestId), to: c, thenClose: true)
                 } else { c.closeAfterWrite = true }
             case .draining: break
@@ -183,7 +187,7 @@ final class SaveShareSocketLoop: @unchecked Sendable {
                 c.input.removeAll(); c.expected = nil; c.phase = .processing; c.deadline = nil
                 // The same bounded parse supplies the switch-off echo and the operation.
                 let request = SaveShareParsedRequest(payload, limit: limits.maxRequestBytes)
-                c.requestId = request.echoID
+                c.requestId = request.echoID; c.isWrite = request.writeOp != nil
                 let respond = responder, started = c.session
                 c.op = Task { [weak self, weak c] in
                     let data = await respond(request, started)
