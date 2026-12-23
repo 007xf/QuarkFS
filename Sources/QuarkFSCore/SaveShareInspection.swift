@@ -4,7 +4,7 @@ import Foundation
 // the provider's answers mean, and what they add up to. It sends nothing.
 //
 // The names of the provider's fields and its codes were measured with the
-// requests of its web page. They are NOT verified with those of QuarkFS.
+// requests of its web page. Those of QuarkFS were tried with two small shares.
 
 package struct SaveShareInvalidField: Error { package let field: SaveShareField }
 

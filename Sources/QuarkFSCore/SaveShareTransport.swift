@@ -4,7 +4,7 @@ import Foundation
 /// neither a request nor a provider answer can supply an address or a query name.
 /// Paths and names of `list`, the two `share` reads and `task` are those that the
 /// provider's web page was measured to use. It sends the `share` reads to another
-/// host; that this one answers them is known from the code of other clients only.
+/// host; this one answered them when two small shares were tried.
 enum SaveShareEndpoint: Sendable, Equatable {
     case member
     case accountInfo

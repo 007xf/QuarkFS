@@ -3,7 +3,7 @@ import QuarkFSCore
 
 /// A drive with folders, and one share. The answers have the fields that the
 /// provider was measured to send to its web page, as far as they matter here.
-/// What it sends to QuarkFS is not verified.
+/// Not every one of them was seen in an answer to QuarkFS.
 final class SaveShareDrive: @unchecked Sendable {
     struct Entry: Sendable {
         /// `name` is in the provider's own form. `size` and `id` are absent in a damaged entry.
@@ -66,7 +66,7 @@ final class SaveShareDrive: @unchecked Sendable {
         func page(_ entries: [Entry], _ number: Int, _ size: Int) -> [[String: Any]] { entries.dropFirst((number - 1) * size).prefix(size).map(\.json) }
         switch endpoint {
         case .member: return Self.data(["total_capacity": quota.total, "use_capacity": quota.used])
-        case .accountInfo: return Self.json(["success": true, "code": "OK", "msg": "", "data": ["user_id": Self.user]])
+        case .accountInfo: return Self.json(["success": true, "code": "OK", "data": ["mobilekps": Self.user]])
         case let .list(parent, number, size):
             guard let all = drive[parent] else { return Self.json(["code": 23018, "status": 404, "message": "message-mark"], 404) }
             let shown = all.filter { hidden[$0.id ?? ""] ?? 0 == 0 }

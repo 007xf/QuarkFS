@@ -8,7 +8,7 @@ struct ProviderCheck: Error, CustomStringConvertible {
 private func expect(_ ok: Bool, _ label: String) throws { if !ok { throw ProviderCheck(label) } }
 
 private let memberBody = #"{"code":0,"status":200,"data":{"total_capacity":90,"use_capacity":20}}"#
-private let accountBody = #"{"success":true,"code":"OK","msg":"","data":{"user_id":"sample-user"}}"#
+private let accountBody = #"{"success":true,"code":"OK","data":{"mobilekps":"sample-user"}}"#
 private func listBody(_ folder: String = "f_1") -> String {
     #"{"code":0,"status":200,"data":{"list":[{"fid":"\#(folder)","dir":true,"file_name":"电影"}]}}"#
 }

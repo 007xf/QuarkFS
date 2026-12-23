@@ -10,7 +10,10 @@ private struct CoreCheck: Error, CustomStringConvertible {
 private func expect(_ ok: Bool, _ label: String) throws { if !ok { throw CoreCheck(label) } }
 private let fixtureToken = String(repeating:"T",count:43)
 private let fMember = #"{"code":0,"status":200,"data":{"total_capacity":90,"use_capacity":20}}"#
-private let fInfo = #"{"success":true,"code":"0","msg":"","data":{"user_id":"local-sample-user"}}"#
+/// A made-up value of the measured form: 112 characters of Base64.
+private let fIdentity = "A1b2+C3d4/A1b2+C3d4/A1b2+C3d4/A1b2+C3d4/A1b2+C3d4/A1b2+C3d4/A1b2+C3d4/A1b2+C3d4/A1b2+C3d4/A1b2+C3d4/A1b2+C3d4/=="
+/// With the fields that the web page was measured to get, and no others.
+private let fInfo = #"{"success":true,"code":"OK","data":{"nickname":"Sample","avatarUri":"https://example.invalid/a","mobilekps":"\#(fIdentity)","config":{}}}"#
 private let fList = #"{"code":0,"status":0,"data":{"list":[{"fid":"f_1","dir":true,"file_name":"电影"}]}}"#
 private func sample(_ text: String, _ status: Int = 200) -> SaveShareFixtureResponse { .init(status:status,body:Data(text.utf8)) }
 
@@ -176,7 +179,7 @@ private func checkSuccessAndSalt(_ r:CoreRig) async throws {
     // Exercise the two HKDF-like domain-separated MAC calls independently of
     // production serialization and hex truncation.
     let tag = HMAC<SHA256>.authenticationCode(for:Array("account-id".utf8),using:.init(data:raw))
-    let mac = HMAC<SHA256>.authenticationCode(for:Array("local-sample-user".utf8),using:.init(data:Data(tag)))
+    let mac = HMAC<SHA256>.authenticationCode(for:Array(fIdentity.utf8),using:.init(data:Data(tag)))
     let alphabet = Array("0123456789abcdef".utf8)
     let expected = "acct_"+String(decoding:mac.prefix(16).flatMap { [alphabet[Int($0>>4)],alphabet[Int($0&15)]] },as:UTF8.self)
     try expect(raw.count == 32 && salt.schemaVersion == 1 && salt.secret.count == 43 && account == expected,"stable account derivation")
@@ -252,27 +255,29 @@ private func checkProvider(_ dir:URL) async throws {
     state.replace { _ in .init(status:200,chunks:[padded,Data([32])]) }
     try kind(try await r.call(),"unknown_cause")
     try expect(state.seen() == [.member], "limit plus one stops before account lookup")
-    for (status,body) in [(401,fInfo),(429,fInfo),(200,#"{"success":true,"code":"0","msg":"","data":{}}"#),
-                          (200,#"{"success":true,"code":"0","msg":"","data":{"user_id":false}}"#),(200,#"{"success":false}"#)] {
+    for (status,body) in [(401,fInfo),(429,fInfo),(200,#"{"success":true,"code":"OK","data":{}}"#),
+                          (200,#"{"success":true,"code":"OK","data":{"mobilekps":false}}"#),(200,#"{"success":true,"code":"OK","data":{"mobilekps":""}}"#),
+                          (200,#"{"success":true,"code":"OK","data":{"nickname":"Sample"}}"#),(200,#"{"success":false}"#),
+                          (200,#"{"success":false,"code":"OK","data":{"mobilekps":"local-sample-user"}}"#)] {
         r.holder.install("a=fake"); state.replace { e in e == .member ? sample(fMember) : sample(body,status) }
         try kind(try await r.call(),"unknown_cause",("reason","identity_unavailable"))
         try expect(state.seen() == [.member,.accountInfo],"failed identity once")
     }
     let state2 = FixtureState(), p = CoreRig(dir,state:state2)
     state2.replace { e in
-        if e == .accountInfo { return sample(#"{"success":true,"code":"","msg":"","data":{"user_id":18446744073709551615}}"#) }
-        return sample(fMember)
+        // The same value, with its slashes written as JSON may write them.
+        sample(e == .accountInfo ? fInfo.replacingOccurrences(of: "/", with: "\\/") : fMember)
     }
-    let integerAnswer = try result(await p.call())
+    let answer = try result(await p.call())
     struct FixtureSalt: Decodable { let secret: String }
     let secret = try JSONDecoder().decode(FixtureSalt.self,from:Data(contentsOf:p.salt)).secret
     guard let bytes = Data(base64Encoded:secret.replacingOccurrences(of:"-",with:"+").replacingOccurrences(of:"_",with:"/")+"=") else {
-        throw CoreCheck("fixture salt for numeric identity")
+        throw CoreCheck("fixture salt for the identity")
     }
     let subkey = HMAC<SHA256>.authenticationCode(for: Data("account-id".utf8), using: .init(data:bytes))
-    let digest = HMAC<SHA256>.authenticationCode(for: Data("18446744073709551615".utf8), using: .init(data:Data(subkey)))
+    let digest = HMAC<SHA256>.authenticationCode(for: Data(fIdentity.utf8), using: .init(data:Data(subkey)))
     let reference = "acct_" + digest.prefix(16).map { String(format:"%02x",$0) }.joined()
-    try expect(integerAnswer["accountId"] as? String == reference, "unsigned integer identity keeps all decimal digits")
+    try expect(answer["accountId"] as? String == reference, "the identity is derived from mobilekps")
     for list in ["null", #"{}"#, #"[false]"#, #"[{},{}]"#] {
         state2.replace { _ in sample("{\"code\":0,\"status\":0,\"data\":{\"list\":\(list)}}") }
         try kind(try await p.call("list_folders",["pageSize":1]),"unknown_cause")
@@ -516,7 +521,7 @@ private func checkAccountSwitch(_ dir: URL) async throws {
         r.state.replace { e in
             switch e {
             case .member: return sample(fMember)
-            case .accountInfo: return sample(#"{"success":true,"code":"0","msg":"","data":{"user_id":"second-fixture-user"}}"#)
+            case .accountInfo: return sample(#"{"success":true,"code":"OK","data":{"mobilekps":"second-fixture-user"}}"#)
             default: return sample(fList)
             }
         }

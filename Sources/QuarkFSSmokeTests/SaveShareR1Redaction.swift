@@ -29,11 +29,11 @@ private final class R1RedactionProvider: @unchecked Sendable {
         let obj: [String: Any]
         if denied {
             obj = ["status": 503, "code": 42, "msg": Self.message + " " + Self.address,
-                   "data": ["user_id": Self.user, "file_name": Self.folder]]
+                   "data": ["mobilekps": Self.user, "file_name": Self.folder]]
         } else {
             switch e {
             case .member: obj = ["code": 0, "status": 200, "data": ["total_capacity": 1000, "use_capacity": 20]]
-            case .accountInfo: obj = ["success": true, "code": "OK", "msg": "", "data": ["user_id": Self.user]]
+            case .accountInfo: obj = ["success": true, "code": "OK", "data": ["mobilekps": Self.user]]
             default: obj = ["code": 0, "status": 200, "data": ["list": [["dir": true, "fid": "f1", "file_name": Self.folder]]]]
             }
         }

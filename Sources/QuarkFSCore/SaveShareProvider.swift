@@ -68,19 +68,15 @@ public final class SaveShareProviderClient: Sendable {
         return SaveShareQuota(total: total, used: used)
     }
 
-    /// Transform the raw user identifier inside the decoder; it is never a
-    /// result or diagnostic and cannot be forwarded outside this method.
+    /// The answer names the account by `mobilekps` only; there is no user ID in it.
+    /// That value is opaque and may change, for example after a new sign-in.
+    /// It is transformed inside the decoder; it is never a result or diagnostic
+    /// and cannot be forwarded outside this method.
     func account(cookie: String, limit: Int, receive: @Sendable ([String]) -> Void, derive: (String) throws -> String) async throws -> String {
         do {
             let (status, obj) = try await response(receive) { try await transport.send(.accountInfo, cookie: cookie, limit: limit) }
-            guard (200...299).contains(status), obj?["success"]?.bool == true, obj?["code"]?.string != nil,
-                  obj?["msg"]?.string != nil, let id = obj?["data"]?.object?["user_id"] else { throw SaveShareFailure(.unknownCause) }
-            if let s = id.string, !s.isEmpty { return try derive(s) }
-            if case let .number(token) = id, !token.utf8.contains(46), !token.utf8.contains(69), !token.utf8.contains(101) {
-                // Provider IDs are opaque: no Double conversion, truncation to
-                // Int64, or rounding of an unsigned 64-bit JSON integer.
-                return try derive(token.utf8.elementsEqual("-0".utf8) ? "0" : token)
-            }
+            if (200...299).contains(status), obj?["success"]?.bool == true,
+               let id = obj?["data"]?.object?["mobilekps"]?.string, !id.isEmpty { return try derive(id) }
         } catch { /* All failures of this distinct envelope mean identity unavailable, never signed out. */ }
         throw SaveShareFailure(.unknownCause, reason: .identityUnavailable)
     }

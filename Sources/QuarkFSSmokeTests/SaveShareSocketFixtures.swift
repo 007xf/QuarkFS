@@ -132,7 +132,7 @@ final class SaveSocketStub: @unchecked Sendable {
         let json: String
         switch endpoint {
         case .member: json = #"{"code":0,"status":200,"data":{"total_capacity":1000,"use_capacity":20}}"#
-        case .accountInfo: json = #"{"success":true,"code":"OK","msg":"","data":{"user_id":"private-account-fixture"}}"#
+        case .accountInfo: json = #"{"success":true,"code":"OK","data":{"mobilekps":"private-account-fixture"}}"#
         default:
             await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
                 lock.lock()

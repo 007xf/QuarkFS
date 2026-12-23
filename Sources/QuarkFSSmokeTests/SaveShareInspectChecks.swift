@@ -25,7 +25,7 @@ private func listing(_ folder: (id: String, name: String)?, _ file: String, id: 
 @Sendable private func healthy(_ endpoint: SaveShareEndpoint) -> SaveShareFixtureResponse {
     switch endpoint {
     case .member: json(#"{"code":0,"status":200,"data":{"total_capacity":90,"use_capacity":20}}"#)
-    case .accountInfo: json(#"{"success":true,"code":"OK","msg":"","data":{"user_id":"\#(Mark.user)"}}"#)
+    case .accountInfo: json(#"{"success":true,"code":"OK","data":{"mobilekps":"\#(Mark.user)"}}"#)
     case .shareToken: json(#"{"code":0,"status":200,"data":{"stoken":"\#(Mark.token)","title":"\#(Mark.title)"}}"#)
     case .shareDetail(_, _, "0", _): listing((Mark.outer, "电影"), "星环战记.mkv", id: Mark.file + "_1", size: 10)
     case .shareDetail(_, _, Mark.outer, _): listing((Mark.inner, "剧集"), "时轨之门.mkv", id: Mark.file + "_2", size: 5)

@@ -79,7 +79,7 @@ private final class ProviderStub: URLProtocol {
         let answer: [String: Any] = Self.lock.withLock {
             Self.cookies.append(request.value(forHTTPHeaderField: "Cookie") ?? "")
             switch url.path {
-            case "/account/info": return ["success": true, "code": "OK", "msg": "", "data": ["user_id": "user-mark"]]
+            case "/account/info": return ["success": true, "code": "OK", "data": ["mobilekps": "user-mark"]]
             case "/1/clouddrive/member": return ["code": 0, "status": 200, "data": ["total_capacity": 100, "use_capacity": 1]]
             case "/1/clouddrive/file/sort": return ["code": 0, "status": 200, "data": ["list": Self.folders], "metadata": ["_total": Self.folders.count]]
             case "/1/clouddrive/file" where isWrite:
