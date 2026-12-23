@@ -18,8 +18,8 @@ private final class R1RedactionProvider: @unchecked Sendable {
     func answer(_ e: SaveShareEndpoint) throws -> SaveShareFixtureResponse {
         let step: Step
         switch e { case .member: step = .member; case .accountInfo: step = .account; default: step = .list }
-        let (denied, broken) = lock.withLock {
-            if step == refused { refusals += 1; carriedCookie = SaveShareStub.cookie == SaveShareR1Fixture.syntheticCookie; return (true, broken) }
+        let (denied, broken) = lock.withLock { () -> (Bool, Bool) in
+            if step == refused { refusals += 1; carriedCookie = SaveShareStub.cookie == SaveShareR1Fixture.syntheticCookie; return (true, self.broken) }
             return (false, false)
         }
         if broken {

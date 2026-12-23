@@ -26,7 +26,7 @@ private final class Vault: CredentialStoring, @unchecked Sendable {
     func save(_ value: String) throws { lock.withLock { self.value = value } }
     func contains() throws -> Bool { lock.withLock { value != nil } }
     func load() throws -> String? {
-        let (found, refused, gate) = lock.withLock { reads += 1; return (value, refuses, gate) }
+        let (found, refused, gate) = lock.withLock { () -> (String?, Bool, Gate?) in reads += 1; return (value, refuses, self.gate) }
         gate?.pass()
         if refused { throw CredentialStoreError.unexpectedStatus(errSecUserCanceled) }
         return found

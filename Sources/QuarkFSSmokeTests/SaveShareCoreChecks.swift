@@ -575,15 +575,21 @@ private func checkReturnDeadlines(_ dir: URL) async throws {
 
 private func checkReadContract(_ dir: URL) async throws {
     let l = SaveShareLimits()
-    try expect([l.maxConnections,l.maxRequestBytes,l.maxResponseBytes,l.maxProviderBytes,l.maxReads,l.readRate] ==
-               [4,65_536,2_097_152,4_194_304,2,30], "wire size, concurrency and rate defaults")
-    try expect([l.readWindow,l.statusCache,l.frameTimeout,l.idleTimeout,l.writeTimeout,l.statusTimeout,l.listTimeout] ==
-               [60,5,5,60,10,15,20], "time defaults")
-    try expect([l.inspectTimeout,l.folderCheckTimeout,l.folderSendTimeout,l.saveCheckTimeout,l.saveSendTimeout,l.saveListTimeout,l.pollInterval,l.writeWindow,
-                l.refreshWindow,l.journalAge] == [30,10,10,30,90,30,0.5,60,60,86_400], "time defaults of the later operations")
-    try expect([l.inspectDepth,l.inspectPages,l.inspectItems,l.inspectTopLevelItems,l.saveRate,l.folderRate,l.refreshRate,l.pollFailures,l.pathDepth,l.pathPages,
-                l.folderPages,l.savedDepth,l.savedPages,l.savedFiles,l.journalBytes,l.recordBytes] ==
-               [8,20,500,100,6,12,10,3,16,20,10,8,20,500,1_048_576,262_144], "counts and sizes of the later operations")
+    // The types are written out: Swift 6.1 calls `==` between two such lists ambiguous.
+    let readCounts: [Int] = [l.maxConnections,l.maxRequestBytes,l.maxResponseBytes,l.maxProviderBytes,l.maxReads,l.readRate]
+    let expectedReadCounts: [Int] = [4,65_536,2_097_152,4_194_304,2,30]
+    try expect(readCounts == expectedReadCounts, "wire size, concurrency and rate defaults")
+    let readTimes: [TimeInterval] = [l.readWindow,l.statusCache,l.frameTimeout,l.idleTimeout,l.writeTimeout,l.statusTimeout,l.listTimeout]
+    let expectedReadTimes: [TimeInterval] = [60,5,5,60,10,15,20]
+    try expect(readTimes == expectedReadTimes, "time defaults")
+    let times: [TimeInterval] = [l.inspectTimeout,l.folderCheckTimeout,l.folderSendTimeout,l.saveCheckTimeout,l.saveSendTimeout,l.saveListTimeout,
+                                 l.pollInterval,l.writeWindow,l.refreshWindow,l.journalAge]
+    let expectedTimes: [TimeInterval] = [30,10,10,30,90,30,0.5,60,60,86_400]
+    try expect(times == expectedTimes, "time defaults of the later operations")
+    let counts: [Int] = [l.inspectDepth,l.inspectPages,l.inspectItems,l.inspectTopLevelItems,l.saveRate,l.folderRate,l.refreshRate,l.pollFailures,
+                         l.pathDepth,l.pathPages,l.folderPages,l.savedDepth,l.savedPages,l.savedFiles,l.journalBytes,l.recordBytes]
+    let expectedCounts: [Int] = [8,20,500,100,6,12,10,3,16,20,10,8,20,500,1_048_576,262_144]
+    try expect(counts == expectedCounts, "counts and sizes of the later operations")
     let r = CoreRig(dir)
     _ = try result(await r.raw(#"{"protocolVersion":1,"requestId":"r","token":"\#(fixtureToken)","op":"list_folders"}"#))
     try expect(r.state.seen() == [.accountInfo,.list(parent:"0",page:1,size:100)], "omitted params: list defaults")
