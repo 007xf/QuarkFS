@@ -508,7 +508,7 @@ struct ContentView: View {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("保存记录")
-                    Text("记录时间、文件数量和结果，不含链接、提取码和文件名。关闭开关或退出登录后仍会保留。")
+                    Text("记录时间、文件数量、结果和文件夹编号，以及账号和分享的代号，不含链接、提取码和文件名。关闭开关或退出登录后仍会保留。")
                         .font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }

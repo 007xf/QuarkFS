@@ -2,24 +2,27 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Browse Quark Drive in Finder or play files through a local WebDAV connection. QuarkFS is an unofficial, **read-only** menu-bar app for **Apple Silicon Macs running macOS 14 or later**. It does not upload, rename, or delete cloud files.
+Browse Quark Drive in Finder or play files through a local WebDAV connection. QuarkFS is an unofficial menu-bar app for **Apple Silicon Macs running macOS 14 or later**. The Finder disk and WebDAV are **read-only**, and QuarkFS never deletes, moves or renames cloud files. An optional switch, off by default, lets a player on this Mac save Quark shares to your drive and create folders.
 
-[Download 2.0.2 for Apple Silicon](https://github.com/007xf/QuarkFS/releases/tag/v2.0.2) · [Installation](#quick-start) · [Infuse](#infuse-setup) · [Flayer](#flayer) · [Troubleshooting](#troubleshooting)
+[Download 2.1.0 for Apple Silicon](https://github.com/007xf/QuarkFS/releases/tag/v2.1.0) · [Installation](#quick-start) · [Infuse](#infuse-setup) · [Flayer](#flayer) · [Saving shares](#saving-shares-from-a-player) · [Troubleshooting](#troubleshooting)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/window-dark.png">
-  <img alt="QuarkFS 2.0.2 showing the Finder disk mounted at /Users/you/Quark and the local WebDAV service ready on 127.0.0.1:8686" src="docs/images/window-light.png" width="826">
+  <img alt="QuarkFS 2.1.0 showing the Finder disk mounted at /Users/you/Quark and the local WebDAV service ready on 127.0.0.1:8686" src="docs/images/window-light.png" width="826">
 </picture>
 
 _Connection overview, rendered from the native window with sample data. The interface is in Simplified Chinese; the labels below match the app._
 
-## What's new in 2.0.2 (build 1)
+## What's new in 2.1.0 (build 1)
 
-> If you encounter a bug, please revert to [2.0.1](https://github.com/007xf/QuarkFS/releases/tag/v2.0.1) or [version 1.2.1](https://github.com/007xf/QuarkFS/releases/tag/v1.2.1).
+> If you encounter a bug, please revert to [version 2.0.2](https://github.com/007xf/QuarkFS/releases/tag/v2.0.2).
 
-- **Multi-stream chunked reads and WebDAV read-ahead.** Local WebDAV enables parallel chunk streams (`--vfs-read-chunk-streams`: 2 in zero-residual, 4 in balanced/performance) and disk read-ahead (`32M` / `128M` / `256M`), tightens `--vfs-read-chunk-size-limit` to `64M`, raises balanced/performance memory buffers to `32M`, and extends `--dir-cache-time` to `30m`. Balanced and performance Finder mounts also enable 4 parallel chunk streams with `16M`/`64M` chunks.
-- **In-memory signed link cache and request coalescing.** Concurrent chunk opens for the same file share one `/1/clouddrive/file/download` request and reuse the signed URL briefly in memory (bounded by URL expiry minus 60 s, capped at 4 minutes, never written to disk). If a cached link receives HTTP 403/410 from the content server, it invalidates and refreshes once; fresh refusals still stop immediately.
-- **Resilient transient CDN resume without wiping verified cache.** Content recovery allows up to 6 attempts with bounded exponential backoff, accepts CDN 302 edge-host hops when the scheme does not downgrade and the strong RFC 9110 `ETag` (`If-Match`) and exact `Content-Range` match, and keeps previously verified VFS cache ranges intact across pure transport drops. Version changes, missing validators, range mismatches, and explicit refusals still fail closed and invalidate the cache. See [ADR 0005](docs/decisions/0005-link-cache-and-multistream-readahead.md).
+- **Save shares from a player (off by default).** Turn on `播放器转存` under `组件与账号` to let a supporting player on this Mac save other people's Quark shares to your drive and create folders. Your sign-in stays in QuarkFS and is never handed to the player.
+- **It can add, never remove or change.** This entry cannot delete, move, rename or upload files, or create shares. QuarkFS does not save a share that is empty, has more than 100 top-level items or was created by you, or when the target folder already has an item of the same name or is too large to check.
+- **No retry when the result is unclear.** If Quark gives no clear answer after a save was sent, QuarkFS does not send it again. The activity log says `结果未知` (result unknown); check your drive.
+- **Nothing changes if you do not use it.** With the switch off, mounting, WebDAV, sign-in and caching work as in 2.0.2.
+
+See [Saving shares from a player](#saving-shares-from-a-player) for use and risks.
 
 Use only files you are authorised to read. QuarkFS reports provider limits, including size restrictions. A healthy local connection does not mean the provider will allow every file. See [large files](#large-files).
 
@@ -29,7 +32,7 @@ Use only files you are authorised to read. QuarkFS reports provider limits, incl
 
 ### Use the release package
 
-1. From [v2.0.2](https://github.com/007xf/QuarkFS/releases/tag/v2.0.2), download `QuarkFS-2.0.2-macOS-arm64.zip` and its `.sha256` file into the same folder. Run `shasum -a 256 -c QuarkFS-2.0.2-macOS-arm64.zip.sha256` there before installing. Stop if the checksum does not match.
+1. From [v2.1.0](https://github.com/007xf/QuarkFS/releases/tag/v2.1.0), download `QuarkFS-2.1.0-macOS-arm64.zip` and its `.sha256` file into the same folder. Run `shasum -a 256 -c QuarkFS-2.1.0-macOS-arm64.zip.sha256` there before installing. Stop if the checksum does not match.
 2. Upgrading? Stop playback, unmount in QuarkFS, then **quit** the app. Unzip and move `QuarkFS.app` into Applications, replacing the old copy. Keep backups zipped so Spotlight finds only one app.
 3. The app is **ad-hoc signed, not Developer ID signed or notarized**. If you trust and have verified the release but Gatekeeper blocks it, try opening once. On macOS 15 or later, use System Settings → Privacy & Security → **Open Anyway** if offered. On macOS 14, Control-click the app in Finder and choose Open.
 4. Open `连接概览` → `扫码登录` and confirm in the Quark app on your phone. For other login options, see `组件与账号`. Login information is stored in the macOS Keychain. Do not share your login Cookie or copied connection details.
@@ -93,6 +96,21 @@ If Infuse shows no folders, check that "Infuse local connection" in QuarkFS says
 
 In a Flayer version with the dedicated QuarkFS source, first sign in to QuarkFS on the same Mac and wait for `Infuse 本机连接` → `已就绪`. In Flayer open **File → NAS & Media Library…** (`文件 → NAS 与媒体库…`, ⇧⌘N), then `网盘 → 夸克网盘（QuarkFS）`. The source discovers the local port and credentials; you do not enter your Quark account password or install macFUSE. Retry in Flayer after changing the port or restarting WebDAV. If that source is absent, use a compatible player's authenticated WebDAV option as described above.
 
+## Saving shares from a player
+
+Off by default, and it needs a player that supports it. Flayer 0.7.2 and earlier do not.
+
+1. Sign in to QuarkFS, then turn on `允许本机播放器把夸克分享存到我的网盘` in the `播放器转存` card under `组件与账号`. macOS may ask whether QuarkFS may read the Keychain.
+2. Choose the share and the folder in the player and confirm there. The player shows the confirmation; QuarkFS does not ask again.
+3. The player shows the result. `运行记录` lists finished saves and saves with an unknown result, not refused ones. After a save, the local WebDAV reads its folders again. In the Finder disk, or in WebDAV while something is playing, a new file can take up to 30 minutes to appear.
+
+Before you use it:
+
+- **Other programs can use it too.** While the switch is on, any program running as you on this Mac can list folders, create folders and save shares through this entry, and it may not ask you first. Turn the switch off when you do not need it.
+- **Shares are saved whole.** You cannot save part of a share. At most 6 saves per minute are allowed.
+- **Quark does not document these interfaces.** It can change or refuse them at any time, and may restrict an account. Save only content you are entitled to use.
+- **What was tested.** On macOS 27.3 with one real Quark account: creating a folder, saving two public shares with one small file each, being refused when saving the same share again because the folder already had a file of that name, and being unable to save with the switch off. Not tried: large shares, shares with several files or a passcode, whether the local WebDAV shows and plays a saved file, a full drive, and use after a new sign-in. macOS 14 was not tested at all. Other behaviour was only tested offline with made-up data and local files.
+
 ## Troubleshooting
 
 - **Connection problems:** click `重新检查` and inspect `组件与账号`. Expand `连接设置` under WebDAV for port changes and restart controls. Try `运行记录` to search recent errors. Redact personal paths, filenames and secrets before sharing logs.
@@ -120,6 +138,8 @@ Since 1.1.1, a second QuarkFS instance is blocked before any connection is set u
 
 Both the mount and the WebDAV server are read-only and refuse writes to the drive. They use separate cache folders.
 
+The only part that can write to the drive is [saving shares from a player](#saving-shares-from-a-player), which is off by default and can only create folders and save shares. While it is on, QuarkFS accepts requests on a local socket that only the current user can access (`Runtime/save.sock`); no network port is opened. Your sign-in is read from the Keychain and kept in the memory of QuarkFS. Turning the switch off stops new requests; a save that was already sent is followed to its end. For a save, QuarkFS sends Quark the share ID, the passcode, the IDs of the items in the share and the ID of the target folder; to create a folder, its name and the ID of its parent folder. Both go with your Cookie and the Quark desktop user agent.
+
 | Policy | Finder mount | WebDAV |
 | --- | --- | --- |
 | No residue (default) | No video data written to disk. 256 MiB of memory read-ahead per open file. | About 2 GiB of short-lived disk cache and a 16 MiB memory buffer per open file. |
@@ -133,9 +153,17 @@ All three WebDAV policies cache the ranges the player asks for without adding di
 ├── Cache
 │   ├── Mount
 │   └── Infuse
-└── Runtime
-    └── rclone.conf
+├── Runtime
+│   ├── rclone.conf
+│   ├── SaveShare-channel.json     # tells players whether saving is on
+│   ├── SaveShare-credential.json  # local access token, only while it is on
+│   └── save.sock                  # only while it is on
+├── SaveShare-Journal.json         # prevents saving twice; entries are kept for 24 hours
+├── SaveShare-Records.jsonl        # save records
+└── SaveShare-Salt.json            # random number for the account and share codes
 ```
+
+- Save records hold the time, operation, result, file count and size, Quark's ID of the folder, and codes for the account and the share. They hold no links, passcodes, file names or folder names. The three `SaveShare` files outside `Runtime` stay after you turn the switch off or sign out. `清除保存记录…` deletes the save records only, not the file that prevents saving twice.
 
 - The runtime configuration is kept in a folder only the current user can access. It is deleted on a normal quit, and on the next launch after a crash.
 - No residue clears WebDAV video data about a minute after the file closes, regardless of the automatic cleaning setting. QuarkFS empties that WebDAV cache on stop, restart, sign-out or quit. After a crash or forced quit, it uses the process record to recover and clean the cache the next time you open QuarkFS. If cleaning fails, QuarkFS reports and logs the error and retries the next time WebDAV starts.
@@ -146,7 +174,7 @@ All three WebDAV policies cache the ranges the player asks for without adding di
 - Update checks contact only `api.github.com` for the public release information of `007xf/QuarkFS`. When "Automatic update check" (自动检查更新) is on (enabled by default), it checks at most once every 24 hours after startup and while running; an automatic check that fails because the Mac is offline is tried again an hour later, at most three times, then waits 24 hours (manual checks, successful checks, rate-limited responses, and other failures restart the 24-hour interval). You can also check on request via "Check for updates" (检查更新 / 检查更新…). Requests use an ephemeral session with cookies, cache, stored credentials and redirects disabled, and send nothing except the running app version in `User-Agent` — no account data, file names or identifiers (as with any web request, GitHub sees the request's IP address). QuarkFS never downloads or installs updates automatically; clicking "View release page" (查看发行页面) opens only the validated `https://github.com/007xf/QuarkFS` page in your default browser. Turn off automatic checks at any time on the "Version & updates" (版本与更新) page.
 - Engine logs record NOTICE level and above. Each log rotates at 10 MB and keeps one backup. Logs can contain network errors and file paths, so check and redact them before attaching them to an issue.
 
-The first time the Keychain asks, enter your Mac login password and choose "Always Allow". The app reuses the converted credential for the rest of the run, so mounting, unmounting and remounting do not read the Keychain again. After an upgrade, macOS may treat an ad-hoc signed build as a new app and ask once more.
+The first time the Keychain asks, enter your Mac login password and choose "Always Allow". The app reuses the converted credential for the rest of the run, so mounting, unmounting and remounting do not read the Keychain again. Turning on saving from a player reads it once more. After an upgrade, macOS may treat an ad-hoc signed build as a new app and ask once more.
 
 ## Project layout
 
@@ -190,6 +218,7 @@ Changes are listed in the [changelog](05%20更新记录.md) (Chinese).
 ## Known limitations
 
 - Quark may deny access to a large file. QuarkFS reports that decision instead of changing its identity. See [Large files](#large-files).
+- Saving shares from a player depends on interfaces that Quark does not document and can stop working at any time. See [Saving shares from a player](#saving-shares-from-a-player).
 - The Quark Drive backend depends on Quark's web interface and a full browser Cookie. Changes to the interface, to risk control or to account policy can force a new login or make the drive unavailable for a while.
 - The upstream Quark backend is still a draft PR, which is why the version is pinned. Re-read the upstream license and changes before updating it.
 - Approval of the macFUSE system extension is controlled by macOS. QuarkFS cannot approve it for you, and it is not a substitute for Apple Developer ID signing and notarization.

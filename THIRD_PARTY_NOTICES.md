@@ -63,6 +63,10 @@ macFUSE 是用户在系统层面独立安装的组件，QuarkFS 不将其打包�
 
 QuarkFS 使用 Apple 的 Swift、SwiftUI、AppKit、Security 和 CoreImage 系统框架。它们由 macOS 提供，不随本仓库重新分发；使用和再分发受 Apple SDK 与系统许可约束。
 
-## 5. 归属和问题反馈
+## 5. 名称还原规则
+
+`Sources/QuarkFSCore/SaveShareName.swift` 是本仓库自行编写的 Swift 代码。为了让播放器转存与只读引擎对同一个文件名得到相同结果，它遵循 Go 标准库 [`html`](https://pkg.go.dev/html) 包（BSD-3-Clause，Copyright (c) 2009 The Go Authors）和 rclone `lib/encoder`（MIT）的还原规则；`Tests/QuarkFSCoreTests/ProviderNameVectors.json` 是用这两者对虚构名称生成的对照数据。
+
+## 6. 归属和问题反馈
 
 “QuarkFS”是本项目用于描述本地桥接工具的名称。本项目与 Quark（夸克）、Infuse、rclone、macFUSE 及其维护者没有隶属、赞助或官方合作关系。发现第三方归属或许可证信息需要修正时，请提交 Issue，并附上具体文件、版本和上游链接；请不要在 Issue 或日志中上传 Cookie、二维码或私人媒体路径。
