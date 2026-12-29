@@ -4,25 +4,25 @@ English | [简体中文](README.zh-CN.md)
 
 Browse Quark Drive in Finder or play files through a local WebDAV connection. QuarkFS is an unofficial menu-bar app for **Apple Silicon Macs running macOS 14 or later**. The Finder disk and WebDAV are **read-only**, and QuarkFS never deletes, moves or renames cloud files. An optional switch, off by default, lets a player on this Mac save Quark shares to your drive and create folders.
 
-[Download 2.1.0 for Apple Silicon](https://github.com/007xf/QuarkFS/releases/tag/v2.1.0) · [Installation](#quick-start) · [Infuse](#infuse-setup) · [Flayer](#flayer) · [Saving shares](#saving-shares-from-a-player) · [Troubleshooting](#troubleshooting)
+[Download 2.1.1 for Apple Silicon](https://github.com/007xf/QuarkFS/releases/tag/v2.1.1) · [Installation](#quick-start) · [Infuse](#infuse-setup) · [Flayer](#flayer) · [Saving shares](#saving-shares-from-a-player) · [Troubleshooting](#troubleshooting)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/window-dark.png">
-  <img alt="QuarkFS 2.1.0 showing the Finder disk mounted at /Users/you/Quark and the local WebDAV service ready on 127.0.0.1:8686" src="docs/images/window-light.png" width="826">
+  <img alt="QuarkFS 2.1.1 showing the Finder disk mounted at /Users/you/Quark and the local WebDAV service ready on 127.0.0.1:8686" src="docs/images/window-light.png" width="826">
 </picture>
 
 _Connection overview, rendered from the native window with sample data. The interface is in Simplified Chinese; the labels below match the app._
 
-## What's new in 2.1.0 (build 1)
+## What's new in 2.1.1 (build 1)
 
-> If you encounter a bug, please revert to [version 2.0.2](https://github.com/007xf/QuarkFS/releases/tag/v2.0.2).
+> If you encounter a bug, please revert to [version 2.1.0](https://github.com/007xf/QuarkFS/releases/tag/v2.1.0).
 
-- **Save shares from a player (off by default).** Turn on `播放器转存` under `组件与账号` to let a supporting player on this Mac save other people's Quark shares to your drive and create folders. Your sign-in stays in QuarkFS and is never handed to the player.
-- **It can add, never remove or change.** This entry cannot delete, move, rename or upload files, or create shares. QuarkFS does not save a share that is empty, has more than 100 top-level items or was created by you, or when the target folder already has an item of the same name or is too large to check.
-- **No retry when the result is unclear.** If Quark gives no clear answer after a save was sent, QuarkFS does not send it again. The activity log says `结果未知` (result unknown); check your drive.
-- **Nothing changes if you do not use it.** With the switch off, mounting, WebDAV, sign-in and caching work as in 2.0.2.
+- **A login that Quark renews is kept.** QuarkFS used to drop the renewed parts and went back to the login of the last sign-in at the next start. They are now merged into the existing Keychain item. Connections are not restarted for this. If saving fails, QuarkFS says so and keeps the old login.
+- **When to scan the QR code again.** The sidebar and the menu bar say so when Quark refuses the login. QuarkFS also suggests it when reads stay below 200 KB/s. That hint looks at the speed only, so a slow network can cause it too.
+- **Scan again without signing out.** Use `重新扫码` under `组件与账号`.
+- **Not tried with a real account.** This was tested offline with a simulated Quark service and local files. It may not solve every case of slow reading.
 
-See [Saving shares from a player](#saving-shares-from-a-player) for use and risks.
+Version 2.1.0 added [saving shares from a player](#saving-shares-from-a-player), which is off by default. For the changes of each version see [05 更新记录.md](05%20更新记录.md) (Chinese).
 
 Use only files you are authorised to read. QuarkFS reports provider limits, including size restrictions. A healthy local connection does not mean the provider will allow every file. See [large files](#large-files).
 
@@ -32,7 +32,7 @@ Use only files you are authorised to read. QuarkFS reports provider limits, incl
 
 ### Use the release package
 
-1. From [v2.1.0](https://github.com/007xf/QuarkFS/releases/tag/v2.1.0), download `QuarkFS-2.1.0-macOS-arm64.zip` and its `.sha256` file into the same folder. Run `shasum -a 256 -c QuarkFS-2.1.0-macOS-arm64.zip.sha256` there before installing. Stop if the checksum does not match.
+1. From [v2.1.1](https://github.com/007xf/QuarkFS/releases/tag/v2.1.1), download `QuarkFS-2.1.1-macOS-arm64.zip` and its `.sha256` file into the same folder. Run `shasum -a 256 -c QuarkFS-2.1.0-macOS-arm64.zip.sha256` there before installing. Stop if the checksum does not match.
 2. Upgrading? Stop playback, unmount in QuarkFS, then **quit** the app. Unzip and move `QuarkFS.app` into Applications, replacing the old copy. Keep backups zipped so Spotlight finds only one app.
 3. The app is **ad-hoc signed, not Developer ID signed or notarized**. If you trust and have verified the release but Gatekeeper blocks it, try opening once. On macOS 15 or later, use System Settings → Privacy & Security → **Open Anyway** if offered. On macOS 14, Control-click the app in Finder and choose Open.
 4. Open `连接概览` → `扫码登录` and confirm in the Quark app on your phone. For other login options, see `组件与账号`. Login information is stored in the macOS Keychain. Do not share your login Cookie or copied connection details.
@@ -126,7 +126,7 @@ Before you use it:
 
 In 2.0.1, file requests use the Quark desktop user agent from 1.2.2. QR login still identifies as QuarkFS. Quark determines which files your account can read.
 
-Direct reads and Finder mounts in No residue mode request a size-limited link once. If Quark still returns code 23018, the connection area, menu bar and activity log show its name and the reason. Check the official Quark app for supported ways to open it. If the error says your login has expired, sign out under “Components & account” and scan the QR code again.
+Direct reads and Finder mounts in No residue mode request a size-limited link once. If Quark still returns code 23018, the connection area, menu bar and activity log show its name and the reason. Check the official Quark app for supported ways to open it. If the error says your login has expired, choose `重新扫码` (scan again) under `组件与账号`.
 
 ### Mount failures
 
@@ -154,7 +154,8 @@ All three WebDAV policies cache the ranges the player asks for without adding di
 │   ├── Mount
 │   └── Infuse
 ├── Runtime
-│   ├── rclone.conf
+│   ├── rclone.conf               # local WebDAV, while it runs
+│   ├── rclone-mount.conf         # Finder disk, while it is mounted
 │   ├── SaveShare-channel.json     # tells players whether saving is on
 │   ├── SaveShare-credential.json  # local access token, only while it is on
 │   └── save.sock                  # only while it is on
@@ -174,7 +175,7 @@ All three WebDAV policies cache the ranges the player asks for without adding di
 - Update checks contact only `api.github.com` for the public release information of `007xf/QuarkFS`. When "Automatic update check" (自动检查更新) is on (enabled by default), it checks at most once every 24 hours after startup and while running; an automatic check that fails because the Mac is offline is tried again an hour later, at most three times, then waits 24 hours (manual checks, successful checks, rate-limited responses, and other failures restart the 24-hour interval). You can also check on request via "Check for updates" (检查更新 / 检查更新…). Requests use an ephemeral session with cookies, cache, stored credentials and redirects disabled, and send nothing except the running app version in `User-Agent` — no account data, file names or identifiers (as with any web request, GitHub sees the request's IP address). QuarkFS never downloads or installs updates automatically; clicking "View release page" (查看发行页面) opens only the validated `https://github.com/007xf/QuarkFS` page in your default browser. Turn off automatic checks at any time on the "Version & updates" (版本与更新) page.
 - Engine logs record NOTICE level and above. Each log rotates at 10 MB and keeps one backup. Logs can contain network errors and file paths, so check and redact them before attaching them to an issue.
 
-The first time the Keychain asks, enter your Mac login password and choose "Always Allow". The app reuses the converted credential for the rest of the run, so mounting, unmounting and remounting do not read the Keychain again. Turning on saving from a player reads it once more. After an upgrade, macOS may treat an ad-hoc signed build as a new app and ask once more.
+The first time the Keychain asks, enter your Mac login password and choose "Always Allow". The app reuses the converted credential for the rest of the run, so mounting, unmounting and remounting do not read the Keychain again. Turning on saving from a player reads it once more. When Quark renews the login, QuarkFS updates the same item, and macOS may ask again. After an upgrade, macOS may treat an ad-hoc signed build as a new app and ask once more.
 
 ## Project layout
 
