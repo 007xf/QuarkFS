@@ -38,7 +38,7 @@ public enum MountPlanBuilder {
         var arguments = [
             "quark:",
             settings.mountPath,
-            "--config", paths.runtimeConfig.path,
+            "--config", paths.mountRuntimeConfig.path,
             "--read-only",
             "--volname", "Quark",
             "--cache-dir", paths.mountCacheDirectory.path,

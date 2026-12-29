@@ -116,13 +116,13 @@ private final class SaveShareWriteRun: @unchecked Sendable {
 }
 
 /// The cookie that one write works with. What the provider renews of it
-/// meanwhile stays here.
+/// meanwhile stays here; the app hears of it, but the shared cookie does not change.
 private final class SaveShareOwnCookie: @unchecked Sendable {
     private let lock = NSLock()
     private var text: String
     init(_ text: String) { self.text = text }
     var value: String { lock.withLock { text } }
-    @Sendable func merge(_ headers: [String]) { lock.withLock { text = SaveShareCookieHolder.merging(text, headers: headers) } }
+    func merge(_ headers: [String]) { lock.withLock { text = SaveShareCookieHolder.merging(text, headers: headers) } }
 }
 
 private struct SaveShareExpired: Error {}
@@ -235,12 +235,16 @@ private final class SaveShareWriteJob: @unchecked Sendable {
             return SaveShareWire.error(writer.holder.snapshot().cookie == nil ? .notSignedIn : .accountMismatch, requestId: id)
         } catch { return SaveShareWire.error(.entryDisabled, requestId: id) }
     }
+    @Sendable private func receive(_ headers: [String]) {
+        cookie.merge(headers)
+        writer.holder.report(headers, generation: snapshot.generation)
+    }
     /// A write counts as one read, however much it asks for.
     private func read<T>(_ call: (_ cookie: String, _ limit: Int, _ receive: @escaping @Sendable ([String]) -> Void) async throws -> T) async throws -> T {
         if isSent { try Task.checkCancellation() } else {
             try current { if !isCharged { try writer.rate.take(); isCharged = true } }
         }
-        return try await call(cookie.value, limits.maxProviderBytes, cookie.merge)
+        return try await call(cookie.value, limits.maxProviderBytes, receive)
     }
     private func checkAccount(_ expected: String) async throws {
         var account = snapshot.account
@@ -334,7 +338,7 @@ private final class SaveShareWriteJob: @unchecked Sendable {
         let write = try provider.seal(.createFolder(parent: request.parent, name: request.name), cookie: cookie.value)
         try dispatch()
         let end = end(after: limits.folderSendTimeout), created: String
-        do { created = try await within(end) { try await self.provider.createFolder(write, limit: self.limits.maxProviderBytes, receive: self.cookie.merge) } }
+        do { created = try await within(end) { try await self.provider.createFolder(write, limit: self.limits.maxProviderBytes, receive: self.receive) } }
         catch { return unknown(error) }
         // It exists. The engine is told only when its listing would show it.
         let isVisible = (try? await within(end) { try await self.wait(for: created, in: parent) }) != nil
@@ -376,7 +380,7 @@ private final class SaveShareWriteJob: @unchecked Sendable {
         let reported: [String]
         do {
             reported = try await within(end(after: limits.saveSendTimeout)) {
-                let task = try await self.provider.save(write, limit: self.limits.maxProviderBytes, receive: self.cookie.merge)
+                let task = try await self.provider.save(write, limit: self.limits.maxProviderBytes, receive: self.receive)
                 return try await self.wait(for: task)
             }
         } catch { return unknown(error) }

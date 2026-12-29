@@ -51,7 +51,7 @@ struct SaveShareTestFiles {
 final class ProviderRig {
     struct Reply { let ok: Bool, result: [String: Any], error: [String: Any] }
     static let token = String(repeating: "T", count: 43), cookie = "session=first; other=kept"
-    let holder = SaveShareCookieHolder(), session = SaveShareSession(token: token)
+    let holder: SaveShareCookieHolder, session = SaveShareSession(token: token)
     let stub: SaveShareStub, processor: SaveShareProcessor, directory: URL
     /// Whether the Keychain has a sign-in, which is not asked of the holder.
     final class Credential: @unchecked Sendable { var isPresent: () throws -> Bool = { true } }
@@ -60,7 +60,9 @@ final class ProviderRig {
     /// With the directory of an earlier rig this one is the next launch.
     init(_ base: URL, at earlier: URL? = nil, limits adjust: (inout SaveShareLimits) -> Void = { _ in }, running: @escaping @Sendable () -> Bool = { false },
          refresh: @escaping @Sendable () -> Bool = { false }, now: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
-         wall: @escaping @Sendable () -> Date = { Date() }, report: @escaping @Sendable (SaveShareEntry.Event) -> Void = { _ in }, _ answer: @escaping SaveShareStub.Answer) throws {
+         wall: @escaping @Sendable () -> Date = { Date() }, report: @escaping @Sendable (SaveShareEntry.Event) -> Void = { _ in },
+         renewed: @escaping SaveShareCookieHolder.Renewed = { _, _, _ in }, _ answer: @escaping SaveShareStub.Answer) throws {
+        holder = SaveShareCookieHolder(renewed: renewed)
         directory = earlier ?? base.appendingPathComponent(UUID().uuidString)
         if earlier == nil { try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]) }
         var limits = SaveShareLimits()

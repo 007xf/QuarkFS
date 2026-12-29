@@ -101,8 +101,45 @@ enum SaveShareCookieMerge {
         return date
     }
 
+    /// One item of a flat header, as it is written there.
+    struct Item { let name: String, pair: String }
+
+    private static func split(_ flat: String) -> [[UInt8]] {
+        Array(flat.utf8).split(separator: 59).map(trimmed).filter { !$0.isEmpty }.map(Array.init)
+    }
+    private static func joined(_ entries: [[UInt8]]) -> String {
+        entries.map { String(decoding: $0, as: UTF8.self) }.joined(separator: "; ")
+    }
+    /// Puts the replacement where the first item of that name is. Nil removes them all.
+    private static func set(_ name: Bytes, to replacement: [UInt8]?, in entries: inout [[UInt8]]) {
+        var next = replacement
+        entries = entries.compactMap { old in
+            guard let (n, _) = pair(old[...]), trimmed(n).elementsEqual(name) else { return old }
+            defer { next = nil }
+            return next
+        }
+        if let next { entries.append(next) }
+    }
+
+    /// The items of `new` that have a value and are not the same in `old`.
+    static func changes(from old: String, to new: String) -> [Item] {
+        let known = Set(split(old))
+        return split(new).compactMap { entry in
+            guard !known.contains(entry), let (rawName, value) = pair(entry[...]) else { return nil }
+            let name = trimmed(rawName)
+            guard !name.isEmpty, !value.isEmpty, !value.elementsEqual([34, 34]) else { return nil }
+            return Item(name: String(decoding: name, as: UTF8.self), pair: String(decoding: entry, as: UTF8.self))
+        }
+    }
+    /// Takes over the items unchanged.
+    static func setting(_ items: [Item], in flat: String) -> String {
+        var entries = split(flat)
+        for item in items { set(Array(item.name.utf8)[...], to: Array(item.pair.utf8), in: &entries) }
+        return joined(entries)
+    }
+
     static func merge(_ input: String, headers: [String], now: Date) -> String {
-        var entries = Array(input.utf8).split(separator: 59).map(trimmed).filter { !$0.isEmpty }.map(Array.init)
+        var entries = split(input)
         for header in headers {
             for record in records(Array(header.utf8)) {
                 let attributes = record.split(separator: 59, omittingEmptySubsequences: false)
@@ -127,15 +164,9 @@ enum SaveShareCookieMerge {
                 if wrap { replacement.append(34) }
                 replacement.append(contentsOf: value)
                 if wrap { replacement.append(34) }
-                var replaced = false
-                entries = entries.compactMap { old in
-                    guard let (n, _) = pair(old[...]), trimmed(n).elementsEqual(name) else { return old }
-                    guard !remove && !replaced else { return nil }
-                    replaced = true; return replacement
-                }
-                if !remove && !replaced { entries.append(replacement) }
+                set(name, to: remove ? nil : replacement, in: &entries)
             }
         }
-        return entries.map { String(decoding: $0, as: UTF8.self) }.joined(separator: "; ")
+        return joined(entries)
     }
 }

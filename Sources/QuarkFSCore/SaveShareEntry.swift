@@ -13,7 +13,7 @@ public final class SaveShareEntry: Sendable {
     /// Why nothing is saved for now, although the entry is open.
     public enum Pause: Sendable, Equatable { case until(Date), untilRestart }
 
-    private let holder = SaveShareCookieHolder(), engine = ReadyEngine()
+    private let holder: SaveShareCookieHolder, engine = ReadyEngine()
     private let records: SaveShareRecords, journal: SaveShareJournal, owner: SaveShareChannelOwner
 
     /// Reads files, and writes some after an interrupted run: not for the main thread.
@@ -21,8 +21,12 @@ public final class SaveShareEntry: Sendable {
     ///   - session: a parameter for tests only.
     ///   - credentialPresent: asked for each request, so it must not make macOS ask the user.
     ///   - report: called on any thread.
+    ///   - renewed: called on any thread with the `Set-Cookie` headers of an answer, the
+    ///     time in nanoseconds since 1970, and the number that `held` takes. Never log the headers.
     public init(paths: AppPaths, appVersion: String, session: URLSessionConfiguration = .ephemeral,
-                credentialPresent: @escaping @Sendable () throws -> Bool, report: @escaping @Sendable (Event) -> Void) throws {
+                credentialPresent: @escaping @Sendable () throws -> Bool, report: @escaping @Sendable (Event) -> Void,
+                renewed: @escaping @Sendable (_ headers: [String], _ time: Int64, _ generation: UInt64) -> Void = { _, _, _ in }) throws {
+        holder = SaveShareCookieHolder(renewed: renewed)
         let files = SaveShareChannelPaths(paths), engine = engine
         records = SaveShareRecords(file: files.records, report: report)
         journal = SaveShareJournal(file: files.journal, records: records)
@@ -42,6 +46,10 @@ public final class SaveShareEntry: Sendable {
 
     public func install(_ cookie: String) { holder.install(cookie) }
     public func forgetCookie() { holder.clear() }
+    /// The sign-in that was installed when the report was made; nil if it is gone.
+    public func held(_ generation: UInt64) -> String? { holder.held(generation) }
+    /// Takes over renewed items of the same sign-in.
+    public func renew(_ pairs: String) { holder.renew(pairs) }
     /// The WebDAV engine, once it answers: before that, the signal that
     /// refreshes its directories would end it. When it stops, that shows by itself.
     public func use(_ record: EngineProcessRecord) { engine.set(record) }

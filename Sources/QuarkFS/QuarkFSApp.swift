@@ -24,9 +24,9 @@ struct QuarkFSApp: App {
         MenuBarExtra {
             MenuBarContent(model: model)
         } label: {
-            let hasReadIssue = model.readIssue != nil
-            let glyphState = MenuBarGlyphState.from(status: model.status, hasReadIssue: hasReadIssue)
-            let label = MenuBarGlyph.accessibilityLabel(for: model.status, hasReadIssue: hasReadIssue)
+            let needsAttention = model.readIssue != nil || model.isLoginExpired
+            let glyphState = MenuBarGlyphState.from(status: model.status, hasReadIssue: needsAttention)
+            let label = MenuBarGlyph.accessibilityLabel(for: model.status, hasReadIssue: needsAttention)
             Image(nsImage: MenuBarGlyph.image(for: glyphState))
                 .accessibilityLabel(label)
         }
@@ -312,7 +312,7 @@ private struct MenuBarContent: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        Text("QuarkFS · \(model.status.title)")
+        Text("QuarkFS · \(model.status.title)" + (model.isLoginExpired ? " · \(ContentView.expiredLoginNotice)" : ""))
 
         Divider()
 
@@ -359,6 +359,8 @@ private struct MenuBarContent: View {
         Text("Infuse · \(model.infuseBridgeDetail)")
         if let issue = model.readIssue {
             Text("最近问题 · \(issue)")
+        } else if model.isReadingSlowly {
+            Text(ContentView.slowReadNotice)
         }
         Button(model.infuseBridgeActive ? "停止 Infuse 连接" : "启动 Infuse 连接",
                systemImage: model.infuseBridgeActive ? "stop.circle" : "play.circle") {

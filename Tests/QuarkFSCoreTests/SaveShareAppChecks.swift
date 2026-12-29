@@ -21,9 +21,20 @@ private final class Gate: @unchecked Sendable {
 /// A Keychain that can be slow or refuse.
 private final class Vault: CredentialStoring, @unchecked Sendable {
     private let lock = NSLock()
-    private var value: String?, reads = 0, refuses = false, gate: Gate?
+    private var value: String?, reads = 0, updates = 0, updateStatus = errSecSuccess, refuses = false, gate: Gate?
     init(_ value: String? = "sid=first") { self.value = value }
     func save(_ value: String) throws { lock.withLock { self.value = value } }
+    func updateExisting(_ value: String) throws {
+        try lock.withLock {
+            updates += 1
+            guard updateStatus == errSecSuccess, self.value != nil else { throw CredentialStoreError.unexpectedStatus(self.value == nil ? errSecItemNotFound : updateStatus) }
+            self.value = value
+        }
+    }
+    var current: String? { lock.withLock { value } }
+    var updateCount: Int { lock.withLock { updates } }
+    /// How a renewal is answered from now on.
+    func answerUpdates(_ status: OSStatus) { lock.withLock { updateStatus = status } }
     func contains() throws -> Bool { lock.withLock { value != nil } }
     func load() throws -> String? {
         let (found, refused, gate) = lock.withLock { () -> (String?, Bool, Gate?) in reads += 1; return (value, refuses, self.gate) }
@@ -62,8 +73,10 @@ private final class Mount: @unchecked Sendable {
 /// The provider: one account, and a drive in which folders can be created.
 private final class ProviderStub: URLProtocol {
     private static let lock = NSLock()
-    private static var cookies = [String](), folders = [[String: Any]]()
-    static func reset() { lock.withLock { cookies = []; folders = [] } }
+    private static var cookies = [String](), folders = [[String: Any]](), renewals = [String: String](), gates = [String: Gate]()
+    static func reset() { lock.withLock { cookies = []; folders = []; renewals = [:]; gates = [:] } }
+    /// What the next answer to this path renews, and what holds the answer back.
+    static func renew(_ path: String, _ header: String, after gate: Gate? = nil) { lock.withLock { renewals[path] = header; gates[path] = gate } }
     /// The cookie of each request so far.
     static var seen: [String] { lock.withLock { cookies } }
     static func session() -> URLSessionConfiguration {
@@ -88,7 +101,10 @@ private final class ProviderStub: URLProtocol {
             default: return ["code": 1, "status": 500]
             }
         }
-        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+        let key = isWrite ? "POST" : url.path
+        let (renewal, gate) = Self.lock.withLock { (Self.renewals.removeValue(forKey: key), Self.gates.removeValue(forKey: key)) }
+        gate?.pass()
+        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: renewal.map { ["Set-Cookie": $0] })!, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: try! JSONSerialization.data(withJSONObject: answer))
         client?.urlProtocolDidFinishLoading(self)
     }
@@ -189,7 +205,7 @@ extension AppBehaviorChecks {
             ("off by default", saveShareOff), ("launch", saveShareLaunch), ("switch", saveShareSwitch), ("unreadable Keychain", saveShareUnreadable),
             ("sign-in", saveShareSignIn), ("late Keychain", saveShareLate), ("busy launch", saveShareBusyLaunch), ("interrupted launch", saveShareInterruptedLaunch),
             ("quit", saveShareQuit), ("failed start", saveShareFailedStart),
-            ("damaged journal", saveSharePause), ("engine and run log", saveShareEngine), ("records", saveShareRecords)
+            ("damaged journal", saveSharePause), ("engine and run log", saveShareEngine), ("records", saveShareRecords), ("renewed login", saveShareRenewal)
         ]
         var failures = [String]()
         for (name, check) in groups {
@@ -231,7 +247,7 @@ extension AppBehaviorChecks {
             await rig.model.bootstrap()
             try expect(rig.isOpen && rig.model.saveShareStatus == .on, "it is open after the launch: \(rig.model.saveShareStatus)")
             try expect(rig.vault.readCount == 1, "the engine and the entry share one look into the Keychain: \(rig.vault.readCount)")
-            try expect(try runtimeConfigLines(rig.paths).contains { $0.contains(fixtureObscured("sid=first")) }, "the engine got the sign-in")
+            try expect(runtimeCookie(rig.paths.runtimeConfig) == "sid=first", "the engine got the sign-in")
             let status = try await rig.ask("status")
             try expect(status.result["signedIn"] as? Bool == true && status.result["credentialUnavailable"] == nil && status.result["freeBytes"] as? Int == 99, "a player is answered: \(status)")
             try expect(status.result["appVersion"] as? String == "2.1.0" && status.result["webdavRunning"] as? Bool == true, "version and engine: \(status.result)")
@@ -436,7 +452,7 @@ extension AppBehaviorChecks {
             try expect(hasAsked && isStored, "the launch looks into the Keychain at once (\(hasAsked)), and a sign-in is stored meanwhile (\(isStored))")
             _ = try await rig.ask("status")
             try expect(Set(ProviderStub.seen) == ["sid=second"], "the entry has the newer one: \(ProviderStub.seen)")
-            try expect(rig.model.infuseBridgeRunning && (try runtimeConfigLines(rig.paths)).contains { $0.contains(fixtureObscured("sid=second")) }, "and so has the engine: \(rig.model.infuseBridgeDetail)")
+            try expect(rig.model.infuseBridgeRunning && runtimeCookie(rig.paths.runtimeConfig) == "sid=second", "and so has the engine: \(rig.model.infuseBridgeDetail)")
         }
         // The switch: each turn asks once, and a late answer to an earlier one says nothing.
         try await with(Rig(isOn: true)) { rig in
@@ -581,6 +597,68 @@ extension AppBehaviorChecks {
                 rig.mount.set(.none)
                 try expect(isCreating && !hasQuit, "\(name): the app goes on")
                 try await check(rig, "\(name) during the start of the entry")
+            }
+        }
+    }
+
+    /// What the provider renews for the entry gets to the Keychain and the engine, and the other way round.
+    @MainActor private static func saveShareRenewal() async throws {
+        func generation(_ rig: Rig) -> UInt64? { Mirror(reflecting: rig.model).descendant("saveShare", "some", "holder", "generation") as? UInt64 }
+        try await with(Rig(isOn: true, vault: Vault("sid=first; tok=first; own=first"))) { rig in
+            await rig.model.bootstrap()
+            let engine = rig.model.infuseBridgeProcessIdentifier, first = generation(rig)
+            ProviderStub.renew("/1/clouddrive/member", "tok=read; Path=/; Max-Age=600")
+            let account = try await rig.ask("status").result["accountId"]
+            try expect(await waitUntil { rig.vault.current == "sid=first; tok=read; own=first" }, "a read: \(rig.vault.current ?? "")")
+            let gate = Gate()
+            ProviderStub.renew("POST", "tok=write; Path=/", after: gate)
+            let written = Task { try await rig.ask("create_folder", ["idempotencyKey": "key-0000000000-1", "expectedAccountId": account ?? "", "parentFolderId": "0", "parentFolderPath": "/", "name": "时轨之门"]) }
+            try expect(await waitUntil { gate.isReached }, "a write is under way")
+            // Meanwhile the engine renews another item, and the entry gets it.
+            try Data(RcloneObscure.obscure("sid=first; tok=first; own=engine").utf8).write(to: rig.file("webdav-renew"), options: .atomic)
+            try expect(await waitUntil { rig.vault.current == "sid=first; tok=read; own=engine" }, "the engine: \(rig.vault.current ?? "")")
+            gate.open()
+            try expect(try await written.value.result["created"] as? Bool == true, "the write goes on")
+            try expect(await waitUntil { rig.vault.current == "sid=first; tok=write; own=engine" }, "a write: \(rig.vault.current ?? "")")
+            try expect(first != nil && generation(rig) == first && rig.model.infuseBridgeProcessIdentifier == engine && rig.vault.readCount == 1, "the same sign-in and the same engine: \(rig.vault.readCount)")
+            let sent = ProviderStub.seen.count
+            _ = try await rig.ask("list_folders", ["parentFolderId": "0"])
+            try expect(ProviderStub.seen.count > sent && ProviderStub.seen.dropFirst(sent).allSatisfy { $0 == "sid=first; tok=write; own=engine" }, "the next request has all of it")
+            await rig.model.restartInfuseBridge()
+            try expect(runtimeCookie(rig.paths.runtimeConfig) == "sid=first; tok=write; own=engine", "and so has the next engine")
+
+            // Turned off and on while the Keychain still has the older one.
+            rig.vault.answerUpdates(errSecUserCanceled)
+            ProviderStub.renew("/1/clouddrive/file/sort", "tok=unsaved")
+            _ = try await rig.ask("list_folders", ["parentFolderId": "0"])
+            try expect(await waitUntil { rig.model.loginSaveIssue == .needsAttention }, "it cannot be stored")
+            await rig.turn(false)
+            await rig.turn(true)
+            let again = ProviderStub.seen.count
+            _ = try await rig.ask("list_folders", ["parentFolderId": "0"])
+            try expect(ProviderStub.seen.dropFirst(again).first == "sid=first; tok=unsaved; own=engine", "the app's own is the newer one: \(ProviderStub.seen.last ?? "")")
+            try expect(!rig.model.logs.contains { $0.contains("tok=") || $0.contains("sid=") }, "nothing of it is in the run log")
+        }
+        // Without an engine, and with answers that come after a new sign-in or after signing out.
+        for isSignedOut in [false, true] {
+            let busy = try listeningSocket()
+            defer { close(busy.descriptor) }
+            try await with(Rig(isOn: true, vault: Vault("sid=first; tok=first"))) { rig in
+                rig.model.settings.infusePort = busy.port
+                await rig.model.bootstrap()
+                try expect(await waitUntil { rig.kept.forPlayers } && !rig.model.infuseBridgeActive, "no engine")
+                ProviderStub.renew("/1/clouddrive/member", "tok=second")
+                _ = try await rig.ask("status")
+                try expect(await waitUntil { rig.vault.current == "sid=first; tok=second" }, "the entry alone: \(rig.vault.current ?? "")")
+                let gate = Gate(), updates = rig.vault.updateCount
+                ProviderStub.renew("/1/clouddrive/file/sort", "tok=late", after: gate)
+                let late = Task { try? await rig.ask("list_folders", ["parentFolderId": "0"]) }
+                try expect(await waitUntil { gate.isReached }, "asked")
+                if isSignedOut { await rig.model.forgetCredential() } else { _ = await rig.model.saveCookieFromQR("sid=new; tok=new") }
+                gate.open()
+                _ = await late.value
+                try? await Task.sleep(for: .milliseconds(300))
+                try expect(rig.vault.current == (isSignedOut ? nil : "sid=new; tok=new") && rig.vault.updateCount == updates, "a late answer changes nothing: \(rig.vault.current ?? "nil")")
             }
         }
     }

@@ -17,6 +17,11 @@ if CommandLine.arguments.dropFirst().elementsEqual(["--process-only"]) {
     try await runIsolatedProcessChecks()
     exit(0)
 }
+if CommandLine.arguments.dropFirst().elementsEqual(["--login-only"]) || CommandLine.arguments.count == 1 {
+    do { try await runLoginRenewalChecks() }
+    catch { FileHandle.standardError.write(Data("FAIL: \(error)\n".utf8)); exit(1) }
+    if CommandLine.arguments.count > 1 { exit(0) }
+}
 if CommandLine.arguments.dropFirst().elementsEqual(["--save-share-inspection-only"]) {
     try await runSaveShareInspectionChecks()
     exit(0)

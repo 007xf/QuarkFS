@@ -20,7 +20,7 @@ public enum EngineIssue: Hashable, Sendable {
         case .rateLimited(let file):
             "读取\(file.map { "“\($0)”" } ?? "文件")时请求过于频繁（429）。请暂停播放或扫描，稍后再试。"
         case .loginExpired:
-            "夸克登录已失效，请在“组件与账号”中退出登录后重新扫码"
+            "夸克登录已失效，请在“组件与账号”中重新扫码"
         case .incompleteRead(let file):
             "无法确认\(file.map { "“\($0)”" } ?? "文件")的分段数据完整，已停止本次读取。请关闭文件后重新打开。"
         case .repeatedReadFailures(let file):
@@ -28,16 +28,23 @@ public enum EngineIssue: Hashable, Sendable {
         }
     }
 
+    /// A filename such as "require login.mkv" is not an engine error.
+    private static func message(of line: String, file: String?) -> String {
+        guard file != nil, let marker = line.range(of: " : "),
+              let end = line[marker.upperBound...].range(of: ": ") else { return line.lowercased() }
+        return line[end.upperBound...].lowercased()
+    }
+
+    /// Whether Quark itself has refused the login. The content host answers 401
+    /// also when only a link is too old: the engine then asks for a new link,
+    /// and that is refused as well if the login has ended.
+    static func hasEndedLogin(_ line: String) -> Bool {
+        classify(line) == .loginExpired
+            && !hasToken("quark content http_status=401", in: message(of: line, file: fileName(in: line)))
+    }
+
     public static func classify(_ line: String) -> EngineIssue? {
-        // A filename such as "require login.mkv" is not an engine error.
-        let file = fileName(in: line)
-        let lowercased: String
-        if file != nil, let marker = line.range(of: " : "),
-           let end = line[marker.upperBound...].range(of: ": ") {
-            lowercased = line[end.upperBound...].lowercased()
-        } else {
-            lowercased = line.lowercased()
-        }
+        let file = fileName(in: line), lowercased = message(of: line, file: file)
         // A session expiry or a rate limit ends a link retry sequence,
         // even when the provider repeats the previous size code.
         if lowercased.contains("require login") || hasToken("http_status=401", in: lowercased)
@@ -94,6 +101,22 @@ public enum EngineIssue: Hashable, Sendable {
     }
 }
 
+/// What the engine says about how fast Quark sends the data.
+public enum EngineReadSpeed: Equatable, Sendable {
+    case slow, recovered
+    /// Only the whole line as our engine writes it, without an object. A state
+    /// that comes and goes is not an `EngineIssue`, which is reported once.
+    public static func classify(_ line: String) -> EngineReadSpeed? {
+        let parts = line.split(separator: " ", maxSplits: 2)
+        guard parts.count == 3 else { return nil }
+        for (prefix, speed) in [("NOTICE: QuarkFS slow read: bps=", Self.slow), ("NOTICE: QuarkFS read recovered: bps=", .recovered)] where parts[2].hasPrefix(prefix) {
+            let number = parts[2].dropFirst(prefix.count).utf8
+            return !number.isEmpty && number.allSatisfy { (48...57).contains($0) } ? speed : nil
+        }
+        return nil
+    }
+}
+
 /// Tail a single generation of a log. Inode replacement restarts even when the new
 /// log is longer; bytes from different generations must never share a diagnostic.
 public final class EngineLogTail: @unchecked Sendable {
@@ -109,6 +132,10 @@ public final class EngineLogTail: @unchecked Sendable {
     private var partialLine = Data()
     private var discardFragment = false
     private static let readLimit = 256 * 1024
+    // Kept here, so that no line is lost to a reader whose result comes too late.
+    private var hasLoginExpired = false, isSlow = false
+    public var isLoginExpired: Bool { lock.withLock { hasLoginExpired } }
+    public var isReadingSlowly: Bool { lock.withLock { isSlow } }
 
     public init(url: URL) {
         self.url = url
@@ -172,8 +199,13 @@ public final class EngineLogTail: @unchecked Sendable {
             return []
         }
         partialLine = Data(buffer[buffer.index(after: lastNewline)...])
-        return String(decoding: buffer[..<lastNewline], as: UTF8.self)
+        let lines = String(decoding: buffer[..<lastNewline], as: UTF8.self)
             .split(whereSeparator: \.isNewline)
             .map(String.init)
+        for line in lines {
+            if let speed = EngineReadSpeed.classify(line) { isSlow = speed == .slow }
+            if EngineIssue.hasEndedLogin(line) { hasLoginExpired = true }
+        }
+        return lines
     }
 }

@@ -15,6 +15,9 @@ public enum CredentialStoreError: LocalizedError {
 
 public protocol CredentialStoring: Sendable {
     func save(_ value: String) throws
+    /// Replaces the value of an item that is there, and never creates one: a
+    /// renewal that comes after signing out must not bring the login back.
+    func updateExisting(_ value: String) throws
     func contains() throws -> Bool
     func load() throws -> String?
     func delete() throws
@@ -52,6 +55,18 @@ public struct KeychainCredentialStore: CredentialStoring, Sendable {
         var insert = query
         attributes.forEach { insert[$0.key] = $0.value }
         let status = SecItemAdd(insert as CFDictionary, nil)
+        guard status == errSecSuccess else {
+            throw CredentialStoreError.unexpectedStatus(status)
+        }
+    }
+
+    public func updateExisting(_ value: String) throws {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        let status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: Data(value.utf8)] as CFDictionary)
         guard status == errSecSuccess else {
             throw CredentialStoreError.unexpectedStatus(status)
         }

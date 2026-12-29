@@ -21,6 +21,10 @@ struct ContentView: View {
         }
     }
 
+    // The menu bar says the same.
+    static let expiredLoginNotice = "登录已失效，请重新扫码"
+    static let slowReadNotice = "读取持续很慢。如果夸克官方应用速度正常，请重新扫码登录。"
+
     @ObservedObject var model: AppModel
     @Environment(\.colorScheme) private var appearance
     @State private var page: Page
@@ -50,6 +54,7 @@ struct ContentView: View {
                         if case .failed(let message) = model.status { warning(message) }
                         if let issue = model.bridgeCacheCleanupIssue { warning(issue) }
                         if let issue = model.readIssue { warning(issue) }
+                        else if model.isReadingSlowly { warning(Self.slowReadNotice) }
                         if let release = model.automaticUpdateBanner { updateBanner(release) }
                         switch page {
                         case .overview: overview
@@ -139,6 +144,21 @@ struct ContentView: View {
             }
             .buttonStyle(.plain).foregroundStyle(.secondary)
             Divider().padding(.horizontal, 9)
+            accountState.padding(.leading, 11).padding(.top, 9)
+        }
+        .padding(.horizontal, 11).padding(.top, 32).padding(.bottom, 19)
+        .frame(width: 180)
+        .background(.regularMaterial)
+        .background(Color.accentColor.opacity(0.045))
+    }
+
+    @ViewBuilder
+    private var accountState: some View {
+        if model.isLoginExpired {
+            inlineNotice(Self.expiredLoginNotice)
+        } else if model.loginSaveIssue != nil {
+            inlineNotice("登录更新未保存")
+        } else {
             HStack(spacing: 8) {
                 Image(systemName: model.preflight.hasCredential ? "checkmark.shield.fill" : "person.crop.circle")
                     .foregroundStyle(model.preflight.hasCredential ? Color.green : .secondary)
@@ -147,12 +167,7 @@ struct ContentView: View {
                     (model.preflight.hasCredential ? "夸克账号已登录" : "夸克账号未登录"))
                     .font(.callout)
             }
-            .padding(.leading, 11).padding(.top, 9)
         }
-        .padding(.horizontal, 11).padding(.top, 32).padding(.bottom, 19)
-        .frame(width: 180)
-        .background(.regularMaterial)
-        .background(Color.accentColor.opacity(0.045))
     }
 
     private var pageHeader: some View {
@@ -429,10 +444,20 @@ struct ContentView: View {
                     }
                     Spacer()
                     if model.preflight.hasCredential {
+                        Button("重新扫码") { model.showingLogin = true }
+                            .disabled(!model.canEditMountPath)
                         Button("退出登录", role: .destructive) { Task { await model.forgetCredential() } }
                             .disabled(!model.canEditMountPath)
                     } else {
                         loginButton
+                    }
+                }
+                if model.loginSaveIssue != nil {
+                    HStack(spacing: 12) {
+                        inlineNotice("登录更新未能保存，下次打开后可能变慢")
+                        Spacer(minLength: 0)
+                        Button("重试") { model.retryLoginSave() }
+                            .accessibilityLabel("重试保存登录信息")
                     }
                 }
                 if !model.preflight.hasCredential {
@@ -448,7 +473,7 @@ struct ContentView: View {
                         .padding(.top, 8)
                     }
                 } else if model.shouldOfferUnmount {
-                    hint("请先卸载磁盘，再退出登录。")
+                    hint("请先卸载磁盘，再重新扫码或退出登录。")
                 }
             }
             .padding(17).panelSurface()

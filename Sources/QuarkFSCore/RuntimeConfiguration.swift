@@ -72,15 +72,64 @@ public enum RuntimeConfiguration {
         }
     }
 
-    /// Removes `url` and any leftover `.rclone-*.tmp` temporary files in the
-    /// same runtime directory (for example after a crash between open and rename).
+    /// Tells whether the engine has written its file again.
+    public struct Stamp: Equatable, Sendable {
+        let inode: UInt64, size: Int64
+        /// In nanoseconds since 1970.
+        let modified: Int64
+        fileprivate init(_ info: stat) {
+            inode = info.st_ino
+            size = info.st_size
+            modified = Int64(info.st_mtimespec.tv_sec) * 1_000_000_000 + Int64(info.st_mtimespec.tv_nsec)
+        }
+    }
+
+    public static func stamp(of url: URL) -> Stamp? {
+        var info = stat()
+        return lstat(url.path, &info) == 0 ? Stamp(info) : nil
+    }
+
+    /// The login in a file that the engine may have written again, with the
+    /// stamp of the very file that was read. Nil if there is none for now.
+    public static func read(_ url: URL) -> (obscuredCookie: String, stamp: Stamp)? {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(), (1...65_536).contains(info.st_size),
+              let data = try? handle.read(upToCount: Int(info.st_size)), data.count == info.st_size,
+              let text = String(data: data, encoding: .utf8), text.hasSuffix("\n") else { return nil }
+        var isQuark = false
+        for line in text.split(whereSeparator: \.isNewline).map({ $0.trimmingCharacters(in: .whitespaces) }) {
+            if line.hasPrefix("[") { isQuark = line == "[quark]"; continue }
+            guard isQuark, let equals = line.firstIndex(of: "="),
+                  line[..<equals].trimmingCharacters(in: .whitespaces) == "cookie" else { continue }
+            let value = line[line.index(after: equals)...].trimmingCharacters(in: .whitespaces)
+            return value.isEmpty ? nil : (value, Stamp(info))
+        }
+        return nil
+    }
+
+    /// Removes `url`, what the engine leaves beside it when it is killed while
+    /// saving (`<name><digits>`, `<name>.old<digits>`), and any leftover
+    /// `.rclone-*.tmp` temporary files in the same runtime directory (for
+    /// example after a crash between open and rename).
     public static func remove(at url: URL) {
         _ = Darwin.unlink(url.path)
         let directory = url.deletingLastPathComponent()
         guard let entries = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else {
             return
         }
-        for name in entries where name.hasPrefix(".rclone-") && name.hasSuffix(".tmp") {
+        let own = url.lastPathComponent
+        func isEngineFile(_ name: String) -> Bool {
+            [own, own + ".old"].contains { prefix in
+                guard name.hasPrefix(prefix) else { return false }
+                let digits = name.utf8.dropFirst(prefix.utf8.count)
+                return !digits.isEmpty && digits.allSatisfy { (48...57).contains($0) }
+            }
+        }
+        for name in entries where name.hasPrefix(".rclone-") && name.hasSuffix(".tmp") || isEngineFile(name) {
             _ = Darwin.unlink(directory.appendingPathComponent(name).path)
         }
     }

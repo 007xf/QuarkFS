@@ -66,6 +66,7 @@ struct SystemServices: Sendable {
     }
 
     var saveShareSession: @Sendable () -> URLSessionConfiguration = { .ephemeral }
+    var loginTiming = LoginRenewal.Timing()
 
     static let live = SystemServices()
 }
@@ -136,6 +137,11 @@ final class AppModel: ObservableObject {
     /// The latest read failure an engine logged, such as Quark refusing a
     /// large file; nil until one occurs after an engine starts.
     @Published private(set) var readIssue: String?
+    /// Whether an engine that runs now has said so.
+    @Published private(set) var isLoginExpired = false
+    @Published private(set) var isReadingSlowly = false
+    /// Why the login that Quark has renewed is not in the Keychain.
+    @Published private(set) var loginSaveIssue: LoginSaveIssue?
     @Published private(set) var shortcuts: ShortcutPreferences
     @Published private(set) var logs: [String] = []
     @Published var cookieInput = ""
@@ -194,7 +200,7 @@ final class AppModel: ObservableObject {
     @Published private var mountStateKnown = true
     private var activeMountPath: String?
     private var infuseBridgeSettings: AppSettings?
-    private var cachedObscuredCookie: String?
+    private let renewal: LoginRenewal
     /// The entry that players use to save shares, from the launch on.
     private var saveShare: SaveShareEntry?
     /// Where the switch has been applied; the setting can be ahead of it.
@@ -296,6 +302,7 @@ final class AppModel: ObservableObject {
     ) {
         self.credentialStore = credentialStore
         self.system = system
+        renewal = LoginRenewal(store: credentialStore, timing: system.loginTiming)
         mountProbe = MountTableProbe(tool: system.mountTable, read: system.mountRead)
         self.defaults = defaults
         self.paths = paths
@@ -350,6 +357,10 @@ final class AppModel: ObservableObject {
                 }
             }
         }
+
+        renewal.changed = { [weak self] in self?.saveShare?.renew($0) }
+        renewal.saved = { [weak self] in self?.appendLog("登录信息已更新并保存") }
+        renewal.issueChanged = { [weak self] in self?.loginSaveIssue = $0 }
 
         updateChecker = UpdateChecker(
             runningVersion: runningVersion,
@@ -440,6 +451,7 @@ final class AppModel: ObservableObject {
         // A crash or force quit skips the cleanup on quit. Each engine start
         // writes the config again, so a leftover copy or temp file is never needed.
         RuntimeConfiguration.remove(at: paths.runtimeConfig)
+        RuntimeConfiguration.remove(at: paths.mountRuntimeConfig)
         await prepareSaveShare(lifetime)
         // By itself: the entry is open now, also if this launch gets no further.
         Task { await readSaveShareCredential() }
@@ -642,8 +654,16 @@ final class AppModel: ObservableObject {
         let report: @Sendable (SaveShareEntry.Event) -> Void = { [weak self] event in
             Task { @MainActor [weak self] in self?.appendLog(Self.text(event)) }
         }
+        let renewed: @Sendable ([String], Int64, UInt64) -> Void = { [weak self] headers, time, generation in
+            Task { @MainActor [weak self] in
+                // Not if there has been another sign-in since the request.
+                guard let self, let held = self.saveShare?.held(generation) else { return }
+                self.renewal.receive(headers, at: time, held: held)
+            }
+        }
         let entry = await Task.detached {
-            try? SaveShareEntry(paths: paths, appVersion: version, session: session(), credentialPresent: { try store.contains() }, report: report)
+            try? SaveShareEntry(paths: paths, appVersion: version, session: session(), credentialPresent: { try store.contains() },
+                                report: report, renewed: renewed)
         }.value
         // Not if the window has been closed or a quit has only begun: the app may go on.
         guard lifetime == quitGeneration else { return }
@@ -697,7 +717,10 @@ final class AppModel: ObservableObject {
             let found = await Task.detached { Result { try store.load() } }.value
             guard revision == credentialRevision else { return }
             credentialRead = nil
-            if case let .success(cookie) = found { saveShare?.install(cookie ?? "") } else { isCredentialUnreadable = true }
+            if case let .success(cookie) = found {
+                // The app can have a renewed one that is not in the Keychain yet.
+                saveShare?.install(cookie.map { renewal.cookie ?? $0 } ?? "")
+            } else { isCredentialUnreadable = true }
             if isLaunching { launchCredential = found }
             updateSaveShareStatus()
         }
@@ -969,6 +992,9 @@ final class AppModel: ObservableObject {
         }
         operationBusy = true
         defer { operationBusy = false }
+        // Before the stop, which can bring a last renewal.
+        renewal.pause()
+        defer { renewal.resume() }
         let wasRunning = infuseBridgeRunning
         // Dismissing the sheet cancels the QR task, but it must not cancel
         // restoration of the old account or startup of a committed new one.
@@ -981,13 +1007,19 @@ final class AppModel: ObservableObject {
                 status = .failed("登录信息尚未保存：无法停止本机连接，请重试")
                 return false
             }
+            // A write that macOS holds back would replace the new login later.
+            guard await renewal.writeEnded() else {
+                if wasRunning && !isShuttingDown { await startCommittedBridge() }
+                reportWaitingKeychain()
+                return false
+            }
             guard !Task.isCancelled, !isShuttingDown else {
                 if wasRunning && !isShuttingDown { await startCommittedBridge() }
                 return false
             }
             try credentialStore.save(cookie)
             invalidatePreflight()
-            cachedObscuredCookie = nil
+            forgetRenewedLogin()
             cookieInput = ""
             showingLogin = false
             RuntimeConfiguration.remove(at: paths.runtimeConfig)
@@ -1002,6 +1034,24 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private func forgetRenewedLogin() {
+        renewal.forget()
+        updateLoginState()
+    }
+
+    private func reportWaitingKeychain() {
+        let message = "钥匙串正在等待确认，请先处理系统弹窗再试"
+        status = .failed(message)
+        appendLog(message)
+    }
+
+    func retryLoginSave() { renewal.retry() }
+
+    private func updateLoginState() {
+        if isLoginExpired != renewal.isLoginExpired { isLoginExpired = renewal.isLoginExpired }
+        if isReadingSlowly != renewal.isReadingSlowly { isReadingSlowly = renewal.isReadingSlowly }
+    }
+
     func forgetCredential() async {
         guard canEditMountPath else {
             status = .failed("请先卸载 Quark")
@@ -1009,11 +1059,19 @@ final class AppModel: ObservableObject {
         }
         operationBusy = true
         defer { operationBusy = false }
+        renewal.pause()
+        defer { renewal.resume() }
+        let wasRunning = infuseBridgeRunning
         do {
             guard await stopInfuseBridge() else { return }
+            guard await renewal.writeEnded() else {
+                if wasRunning { await startInfuseBridge() }
+                reportWaitingKeychain()
+                return
+            }
             try credentialStore.delete()
             invalidatePreflight()
-            cachedObscuredCookie = nil
+            forgetRenewedLogin()
             RuntimeConfiguration.remove(at: paths.runtimeConfig)
             appendLog("已从钥匙串删除夸克登录信息")
             replaceSaveShareCredential(nil)
@@ -1043,15 +1101,14 @@ final class AppModel: ObservableObject {
             let mountPath = mountSettings.mountPath
             let engine = URL(fileURLWithPath: enginePath)
             let scope = mountScope
-            try await prepareRuntimeConfig(engine: engine)
+            try await prepareLogin()
             let manager = SafeCacheManager(cacheRoot: paths.mountCacheDirectory, allowedParent: paths.supportDirectory)
             let cache = try await Task.detached { try manager.pinExistingRoot() }.value
-            // Configuration may suspend for credential preparation. An earlier
-            // preflight cannot authorize occupying a path after that suspension.
+            // Credential preparation may suspend. An earlier preflight cannot
+            // authorize occupying a path after that suspension.
             let latest = await inspectMount(scope)
             guard latest == MountPresence.none else {
                 if let latest { publishMountStatus(latest, at: scope.path) }
-                if infuseBridgeProcess == nil { RuntimeConfiguration.remove(at: paths.runtimeConfig) }
                 return
             }
             try cache.validate()
@@ -1081,6 +1138,7 @@ final class AppModel: ObservableObject {
                 }
             }
 
+            try renewal.start(.mount, config: paths.mountRuntimeConfig, tail: logTail)
             try process.run()
             let deadline = ContinuousClock.now.advanced(by: system.confirmationBudget)
             invalidateMountWork()
@@ -1096,7 +1154,7 @@ final class AppModel: ObservableObject {
             status = .mounting
             readIssue = nil
             mountLogMonitor?.cancel()
-            mountLogMonitor = monitorEngineLog(logTail, source: "磁盘挂载") { [weak self] in
+            mountLogMonitor = monitorEngineLog(logTail, source: "磁盘挂载", engine: .mount) { [weak self] in
                 self?.engineProcess === process
             }
             appendLog("正在挂载 \(mountPath)")
@@ -1124,7 +1182,7 @@ final class AppModel: ObservableObject {
                                          openFinder: mountSettings.openFinderAfterMount, deadline: deadline)
             }
         } catch {
-            if infuseBridgeProcess == nil, engineProcess == nil { RuntimeConfiguration.remove(at: paths.runtimeConfig) }
+            if engineProcess == nil { finishEngineLogin(.mount) }
             status = .failed(error.localizedDescription)
             appendLog("挂载失败：\(error.localizedDescription)")
         }
@@ -1308,7 +1366,7 @@ final class AppModel: ObservableObject {
 
         do {
             let engine = URL(fileURLWithPath: enginePath)
-            try await prepareRuntimeConfig(engine: engine)
+            try await prepareLogin()
             let credentials = try webDAVCredentials()
             let process = Process()
             process.executableURL = engine
@@ -1329,6 +1387,7 @@ final class AppModel: ObservableObject {
             }
 
             guard !Task.isCancelled, !isShuttingDown, settings.infusePort == bridgeSettings.infusePort else { return }
+            try renewal.start(.bridge, config: paths.runtimeConfig, tail: logTail)
             try process.run()
             infuseBridgeProcess = process
             infuseBridgeActive = true
@@ -1357,7 +1416,7 @@ final class AppModel: ObservableObject {
             infuseBridgeDetail = "正在检查本机连接…"
             readIssue = nil
             bridgeLogMonitor?.cancel()
-            bridgeLogMonitor = monitorEngineLog(logTail, source: "Infuse 连接") { [weak self] in
+            bridgeLogMonitor = monitorEngineLog(logTail, source: "Infuse 连接", engine: .bridge) { [weak self] in
                 self?.infuseBridgeProcess === process
             }
             let configuration = URLSessionConfiguration.ephemeral
@@ -1414,6 +1473,7 @@ final class AppModel: ObservableObject {
             infuseBridgeDetail = detail
             appendLog(detail)
         } catch {
+            if infuseBridgeProcess == nil { finishEngineLogin(.bridge) }
             infuseBridgeRunning = false
             infuseBridgeDetail = "启动失败：\(error.localizedDescription)"
             appendLog("Infuse 本机连接\(infuseBridgeDetail)")
@@ -1445,6 +1505,7 @@ final class AppModel: ObservableObject {
             infuseBridgeRunning = false
             bridgeLogMonitor?.cancel()
             bridgeLogMonitor = nil
+            finishEngineLogin(.bridge)
             if infuseBridgeSettings?.profile == .zeroResidual {
                 await clearStoppedBridgeCache()
             }
@@ -1512,38 +1573,28 @@ final class AppModel: ObservableObject {
         settings.mountPath = url.path
     }
 
-    private func prepareRuntimeConfig(engine: URL) async throws {
-        let obscured = try await obscuredCookie(engine: engine)
+    /// Makes sure that the login is here before an engine starts. Its
+    /// configuration is written right before the start, by `renewal`.
+    private func prepareLogin() async throws {
+        if renewal.obscured == nil {
+            // The switch can have been turned off and on again meanwhile, with a new question.
+            while let credentialRead { await credentialRead.value }
+        }
+        if renewal.obscured == nil {
+            let found = launchCredential ?? Result { try credentialStore.load() }
+            launchCredential = nil
+            guard let cookie = try found.get()?.trimmingCharacters(in: .whitespacesAndNewlines), !cookie.isEmpty else {
+                throw QuarkLoginError.missingCookie
+            }
+            try renewal.load(cookie)
+        }
         try paths.prepare()
-        try RuntimeConfiguration.write(obscuredCookie: obscured, to: paths.runtimeConfig)
     }
 
-    private func obscuredCookie(engine: URL) async throws -> String {
-        if let cachedObscuredCookie {
-            return cachedObscuredCookie
-        }
-        // The switch can have been turned off and on again meanwhile, with a new question.
-        while let credentialRead { await credentialRead.value }
-        let found = launchCredential ?? Result { try credentialStore.load() }
-        launchCredential = nil
-        guard let cookie = try found.get(), !cookie.isEmpty else {
-            throw QuarkLoginError.missingCookie
-        }
-        let result = try await Task.detached {
-            try ProcessRunner.run(
-                executable: engine,
-                arguments: ["obscure", "-"],
-                input: Data((cookie + "\n").utf8)
-            )
-        }.value
-        guard result.status == 0 else {
-            throw CocoaError(.executableLoad, userInfo: [
-                NSLocalizedDescriptionKey: result.standardError.trimmingCharacters(in: .whitespacesAndNewlines)
-            ])
-        }
-        let obscured = result.standardOutput.trimmingCharacters(in: .whitespacesAndNewlines)
-        cachedObscuredCookie = obscured
-        return obscured
+    /// Reads the last renewal of an engine that is gone and removes its configuration.
+    private func finishEngineLogin(_ engine: LoginRenewal.Engine) {
+        renewal.finish(engine)
+        updateLoginState()
     }
 
     func shutdownNow() async -> Bool {
@@ -1582,13 +1633,17 @@ final class AppModel: ObservableObject {
                 return false
             }
         }
+        // Nothing refuses the quit from here on.
+        await renewal.settle()
         RuntimeConfiguration.remove(at: paths.runtimeConfig)
+        RuntimeConfiguration.remove(at: paths.mountRuntimeConfig)
         quitGeneration &+= 1
         dropCredentialRead()
         stopAutomaticUpdateSchedule()
         // Whatever this leaves names a process that is gone.
         try? saveShare?.quit()
         saveShare = nil
+        forgetRenewedLogin()
         return true
     }
 
@@ -1684,9 +1739,7 @@ final class AppModel: ObservableObject {
         mountDiagnostics = nil
         engineProcess = nil
         ownedMountCache = nil
-        if infuseBridgeProcess == nil, !operationBusy {
-            RuntimeConfiguration.remove(at: paths.runtimeConfig)
-        }
+        finishEngineLogin(.mount)
     }
 
     private func handleTermination(process: Process, status terminationStatus: Int32) async {
@@ -1785,10 +1838,12 @@ final class AppModel: ObservableObject {
     }
 
     /// Engines write read failures only to their log files. Follow the log
-    /// while the engine is current and report each distinct issue once.
+    /// while the engine is current and report each distinct issue once. Look at
+    /// the same time whether the engine has renewed the login in its configuration.
     func monitorEngineLog(
         _ tail: EngineLogTail,
         source: String,
+        engine: LoginRenewal.Engine? = nil,
         interval: Duration = .seconds(1),
         read: @escaping @Sendable (EngineLogTail) async -> [EngineIssue] = { tail in
             await Task.detached(priority: .utility) { tail.readNewLines().compactMap(EngineIssue.classify) }.value
@@ -1827,6 +1882,10 @@ final class AppModel: ObservableObject {
                     if issue == .loginExpired, source == "Infuse 连接", self.infuseBridgeRunning {
                         self.infuseBridgeDetail = issue.message
                     }
+                }
+                if let engine {
+                    self.renewal.poll(engine)
+                    self.updateLoginState()
                 }
             }
         }

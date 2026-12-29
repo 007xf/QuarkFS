@@ -47,8 +47,26 @@ private final class StubUpdateTransport: @unchecked Sendable {
 private final class TestCredentials: CredentialStoring, @unchecked Sendable {
     private let lock = NSLock()
     private var value: String? = "test-only-cookie"
-    private var reads = 0
+    private var reads = 0, updates = 0, status = errSecSuccess, gate: DispatchSemaphore?
+    init(_ value: String = "test-only-cookie") { self.value = value }
     func save(_ value: String) throws { lock.lock(); defer { lock.unlock() }; self.value = value }
+    func updateExisting(_ value: String) throws {
+        let (status, gate) = lock.withLock { () -> (OSStatus, DispatchSemaphore?) in updates += 1; return (self.status, self.gate) }
+        gate?.wait()
+        gate?.signal()
+        try lock.withLock {
+            guard status == errSecSuccess, self.value != nil else {
+                throw CredentialStoreError.unexpectedStatus(self.value == nil ? errSecItemNotFound : status)
+            }
+            self.value = value
+        }
+    }
+    /// How the Keychain answers a renewal from now on.
+    func answer(_ status: OSStatus) { lock.withLock { self.status = status } }
+    /// Holds the updates from now on, like a question of macOS, until the result is signalled.
+    func hold() -> DispatchSemaphore { let gate = DispatchSemaphore(value: 0); lock.withLock { self.gate = gate }; return gate }
+    func release(_ gate: DispatchSemaphore) { lock.withLock { self.gate = nil }; gate.signal() }
+    var updateCount: Int { lock.withLock { updates } }
     func contains() throws -> Bool { lock.lock(); defer { lock.unlock() }; return value != nil }
     func load() throws -> String? { lock.lock(); defer { lock.unlock() }; reads += 1; return value }
     func delete() throws { lock.lock(); defer { lock.unlock() }; value = nil }
@@ -265,6 +283,7 @@ struct AppBehaviorChecks {
         }
         if mode.elementsEqual(["--login-only"]) {
             do {
+                try await checkLoginRenewal(root: root, suite: suite)
                 try await checkLoginDuringOtherWork(root: root, suite: suite)
                 print("PASS: login handoff, cancellation before commit and sheet dismissal after commit")
             } catch { FileHandle.standardError.write(Data("FAIL: \(error.localizedDescription)\n".utf8)); exit(1) }
@@ -387,7 +406,8 @@ struct AppBehaviorChecks {
                         "an expired session is still reported after 20 other engine issues have been shown")
             let configLines = try runtimeConfigLines(paths)
             try require(configLines.first == "[quark]" && configLines.contains("type = quark")
-                        && configLines.contains("cookie = \(fixtureObscured("test-only-cookie"))"),
+                        && configLines.contains { $0.hasPrefix("cookie = ") }
+                        && runtimeCookie(paths.runtimeConfig) == "test-only-cookie",
                         "runtime config names the quark remote and carries the obscured Keychain cookie")
             try require(try permissions(of: paths.runtimeConfig) == 0o600, "runtime config is readable only by the user")
             try require(configLines.contains("user_agent = \(RuntimeConfiguration.quarkClientUserAgent)"),
@@ -590,6 +610,7 @@ struct AppBehaviorChecks {
                         "the zero-residual bridge is serving again")
 
             try await checkCancelledQuit(root: root, suite: suite)
+            try await checkLoginRenewal(root: root, suite: suite)
             try await checkLoginDuringOtherWork(root: root, suite: suite)
             try await checkUnmountOutcomes(root: root, suite: suite)
             try await checkRelaunchAfterCrash(root: root, suite: suite)
@@ -610,13 +631,13 @@ struct AppBehaviorChecks {
             model.cookieInput = "replacement-test-only-cookie"
             await model.saveCookie()
             try require(model.infuseBridgeRunning && credentials.loadCount == 2, "new login invalidates cached credentials")
-            try require(try runtimeConfigLines(paths).contains("cookie = \(fixtureObscured("replacement-test-only-cookie"))"),
+            try require(runtimeCookie(paths.runtimeConfig) == "replacement-test-only-cookie",
                         "the runtime config uses the cookie of the new login")
             model.cookieInput = "second-test-only-cookie"
             await model.saveCookie() // A login without logging out first.
             try require(model.infuseBridgeRunning && credentials.loadCount == 3,
                         "a login while still logged in re-reads the new credential instead of the cached one")
-            try require(try runtimeConfigLines(paths).contains("cookie = \(fixtureObscured("second-test-only-cookie"))"),
+            try require(runtimeCookie(paths.runtimeConfig) == "second-test-only-cookie",
                         "a login while still logged in writes the new cookie to the runtime config")
             let quitLeftover = paths.runtimeDirectory.appendingPathComponent(".rclone-quit-leftover.tmp")
             try Data("leftover-secret".utf8).write(to: quitLeftover)
@@ -765,6 +786,247 @@ struct AppBehaviorChecks {
         }
     }
 
+    /// An app whose engines renew the login, as `EngineFixture.py` plays it.
+    @MainActor private final class RenewalRig {
+        let paths: AppPaths, credentials: TestCredentials, fake: FakeSystem, model: AppModel, root: URL
+        private let suite: String
+        init(_ root: URL, _ suite: String, _ name: String, _ cookie: String = "a=1; b=1; c=1", retry: Duration = .seconds(60)) throws {
+            self.root = root.appendingPathComponent("Renewal-" + name)
+            self.suite = suite + ".renewal-" + name
+            paths = AppPaths(baseDirectory: self.root.appendingPathComponent("Support"))
+            try paths.prepare()
+            fake = try FakeSystem(supportDirectory: paths.supportDirectory)
+            credentials = TestCredentials(cookie)
+            var services = fake.services
+            services.loginTiming.retryDelay = retry
+            model = AppModel(credentialStore: credentials, defaults: UserDefaults(suiteName: self.suite)!, paths: paths, system: services,
+                             runningVersion: "1.1.3", openURL: { _ in }, updateTransport: StubUpdateTransport().makeTransport())
+            model.settings.mountPath = self.root.appendingPathComponent("Mount").path
+            model.settings.infusePort = try freePort()
+            model.settings.openFinderAfterMount = false
+            model.settings.automaticUpdateCheck = false
+        }
+        func file(_ name: String) -> URL { paths.supportDirectory.appendingPathComponent(name) }
+        func tell(_ marker: String, _ text: String) throws { try Data(text.utf8).write(to: file(marker), options: .atomic) }
+        func renew(_ marker: String, _ cookie: String) throws { try tell(marker, try RcloneObscure.obscure(cookie)) }
+        func mount() async throws {
+            await model.mount()
+            try require(await waitUntil { model.status == .mounted }, "the simulated mount is ready: \(model.status)")
+        }
+        var mountPID: String? { try? String(contentsOf: file("fake-mount-started"), encoding: .utf8) }
+        /// What is left of the engines' configurations.
+        var configurations: [String] {
+            ((try? FileManager.default.contentsOfDirectory(atPath: paths.runtimeDirectory.path)) ?? []).filter { $0.contains("rclone") }
+        }
+        /// All text that the app or its engines have left, and what the window shows.
+        func traces() throws -> String {
+            var text = model.logs.joined(separator: "\n") + "\(model.status)" + model.infuseBridgeDetail + (model.readIssue ?? "")
+            for case let url as URL in FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey])!
+            where try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true {
+                text += url.lastPathComponent + String(decoding: try Data(contentsOf: url), as: UTF8.self)
+            }
+            return text
+        }
+        func end() async {
+            try? Data().write(to: fake.table)
+            _ = await model.shutdownNow()
+            UserDefaults.standard.removePersistentDomain(forName: suite)
+        }
+    }
+
+    @MainActor static func checkLoginRenewal(root: URL, suite: String) async throws {
+        func with(_ rig: RenewalRig, _ body: (RenewalRig) async throws -> Void) async throws {
+            do { try await body(rig) } catch { await rig.end(); throw error }
+            await rig.end()
+        }
+        func seconds(_ body: () async throws -> Void) async rethrows -> Double {
+            let start = ContinuousClock.now
+            try await body()
+            return start.duration(to: .now) / .seconds(1)
+        }
+
+        // From both engines into the Keychain, and into the next engine.
+        try await with(RenewalRig(root, suite, "engines", "a=secret-1; b=secret-1; c=secret-1")) { rig in
+            let model = rig.model, credentials = rig.credentials, paths = rig.paths
+            await model.bootstrap()
+            try await rig.mount()
+            try require(runtimeCookie(paths.runtimeConfig) == "a=secret-1; b=secret-1; c=secret-1" && runtimeCookie(paths.mountRuntimeConfig) == runtimeCookie(paths.runtimeConfig),
+                        "each engine has a configuration of its own")
+            let bridge = model.infuseBridgeProcessIdentifier, mount = rig.mountPID
+            try rig.renew("webdav-renew", "a=secret-2; b=secret-1; c=secret-1")
+            try require(await waitUntil { credentials.current == "a=secret-2; b=secret-1; c=secret-1" }, "a renewal of WebDAV is stored")
+            try rig.renew("mount-renew", "a=secret-1; b=secret-2; c=secret-1")
+            try require(await waitUntil { credentials.current == "a=secret-2; b=secret-2; c=secret-1" }, "a renewal of the disk does not undo it")
+            try rig.renew("webdav-renew", "a=secret-3; b=secret-1; c=secret-1")
+            try require(await waitUntil { credentials.current == "a=secret-3; b=secret-2; c=secret-1" }, "nor the other way round")
+            try require(bridge != nil && model.infuseBridgeProcessIdentifier == bridge && rig.mountPID == mount && model.status == .mounted
+                        && (try String(contentsOf: rig.file("webdav-start-count"), encoding: .utf8)) == "1", "both engines run on")
+            try require(model.logs.filter { $0.contains("登录信息已更新并保存") }.count == 1, "the run log says it once a minute")
+
+            try rig.renew("webdav-renew-on-stop", "a=secret-3; b=secret-1; c=secret-4")
+            await model.disconnectInfuseBridge()
+            try require(await waitUntil { credentials.current == "a=secret-3; b=secret-2; c=secret-4" }, "the last renewal before the stop is read")
+            try require(rig.configurations == [paths.mountRuntimeConfig.lastPathComponent], "the stopped engine leaves nothing, the other one keeps its file: \(rig.configurations)")
+            await model.restartInfuseBridge()
+            try require(model.infuseBridgeRunning && runtimeCookie(paths.runtimeConfig) == "a=secret-3; b=secret-2; c=secret-4", "the next engine starts with all of it")
+
+            // Refused: both engines live on, with their files.
+            try fake(rig, busy: true)
+            try require(await model.shutdownNow() == false && rig.configurations.count == 2, "a refused quit clears nothing: \(rig.configurations)")
+            try fake(rig, busy: false)
+            try rig.renew("webdav-renew", "a=secret-5; b=secret-2; c=secret-4")
+            try require(await waitUntil { credentials.current == "a=secret-5; b=secret-2; c=secret-4" }, "and renewals still arrive")
+            await model.refreshPreflight()
+
+            // Killed right after a renewal, long before the next look at the file.
+            try RuntimeConfiguration.write(obscuredCookie: RcloneObscure.obscure("a=secret-5; b=secret-6; c=secret-4"), to: paths.runtimeConfig)
+            guard let pid = model.infuseBridgeProcessIdentifier else { throw POSIXError(.ESRCH) }
+            kill(pid, SIGKILL)
+            try require(await waitUntil { !model.infuseBridgeActive && credentials.current == "a=secret-5; b=secret-6; c=secret-4" }, "an engine that has crashed is read too")
+            try rig.renew("mount-renew-on-stop", "a=secret-7; b=secret-2; c=secret-1")
+            model.unmount()
+            try require(await waitUntil { model.status == .notMounted && credentials.current == "a=secret-7; b=secret-6; c=secret-4" }, "so is the disk after unmounting: \(model.status)")
+            try require(rig.configurations.isEmpty, "\(rig.configurations)")
+
+            await model.restartInfuseBridge()
+            try await rig.mount()
+            try rig.renew("webdav-renew-on-stop", "a=secret-7; b=secret-8; c=secret-4")
+            try rig.renew("mount-renew-on-stop", "a=secret-7; b=secret-6; c=secret-8")
+            try require(await model.shutdownNow() && credentials.current == "a=secret-7; b=secret-8; c=secret-8", "a quit waits for the last of both")
+            try require(rig.configurations.isEmpty, "a quit leaves no configuration: \(rig.configurations)")
+            try require(try rig.traces().contains("engine-arguments") && !rig.traces().contains("secret-"), "no login in the run log, the engines' arguments or a file")
+            let obscured = try rig.traces().components(separatedBy: CharacterSet(charactersIn: " \n\"=")).contains { (try? RcloneObscure.reveal($0))?.contains("secret-") == true }
+            try require(!obscured, "nor in the engine's form")
+        }
+        print("PASS: login renewals of both engines reach the Keychain and the next engine, also the last ones before a stop, a crash and a quit")
+
+        // An engine that fails at once leaves no login, and neither do killed ones of an earlier run.
+        try await with(RenewalRig(root, suite, "leftovers")) { rig in
+            for name in ["rclone.conf", "rclone.conf12", "rclone.conf.old3", "rclone-mount.conf", "rclone-mount.conf4", "rclone-mount.conf.old5"] {
+                try Data("left".utf8).write(to: rig.paths.runtimeDirectory.appendingPathComponent(name))
+            }
+            await rig.model.bootstrap()
+            try require(rig.configurations == ["rclone.conf"] && runtimeCookie(rig.paths.runtimeConfig) != nil, "the launch clears both: \(rig.configurations)")
+            try Data().write(to: rig.fake.table.deletingLastPathComponent().appendingPathComponent("fake-mount-busy"))
+            await rig.model.mount()
+            try require(await waitUntil { if case .failed = rig.model.status { return !rig.model.mountOperationInProgress && !rig.model.isBusy }; return false }, "the mount fails")
+            try require(rig.configurations == ["rclone.conf"], "a failed mount clears its own only: \(rig.configurations)")
+        }
+
+        // A Keychain that does not take it.
+        try await with(RenewalRig(root, suite, "failures", retry: .milliseconds(500))) { rig in
+            let model = rig.model, credentials = rig.credentials
+            await model.bootstrap()
+            credentials.answer(errSecIO)
+            try rig.renew("webdav-renew", "a=2; b=1; c=1")
+            try require(await waitUntil { model.loginSaveIssue == .willRetry }, "the window knows")
+            try require(await waitUntil { model.loginSaveIssue == .needsAttention }, "after the second try too")
+            try await Task.sleep(for: .milliseconds(1200))
+            try require(credentials.updateCount == 2 && credentials.current == "a=1; b=1; c=1" && !model.logs.contains { $0.contains("已更新并保存") }, "one retry, and the old login stays: \(credentials.updateCount)")
+            credentials.answer(errSecSuccess)
+            model.retryLoginSave()
+            try require(await waitUntil { model.loginSaveIssue == nil && credentials.current == "a=2; b=1; c=1" }, "the user can try again")
+            credentials.answer(errSecUserCanceled)
+            try rig.renew("webdav-renew", "a=3; b=1; c=1")
+            try require(await waitUntil { model.loginSaveIssue == .needsAttention }, "refused")
+            try rig.renew("webdav-renew", "a=4; b=1; c=1")
+            try await Task.sleep(for: .milliseconds(1800))
+            await model.restartInfuseBridge()
+            try require(credentials.updateCount == 4 && runtimeCookie(rig.paths.runtimeConfig) == "a=4; b=1; c=1", "nobody is asked again, and the engine still gets the newest: \(credentials.updateCount)")
+            try require(await model.saveCookieFromQR("a=5"), "a new sign-in")
+            try require(model.loginSaveIssue == nil && credentials.current == "a=5" && runtimeCookie(rig.paths.runtimeConfig) == "a=5", "settles it")
+        }
+        print("PASS: a renewal that cannot be stored is kept, tried once more, and not again after a refusal")
+
+        // macOS holds a write: an account change gives up in time, and is not overtaken.
+        try await with(RenewalRig(root, suite, "accounts")) { rig in
+            let model = rig.model, credentials = rig.credentials
+            await model.bootstrap()
+            let gate = credentials.hold()
+            try rig.renew("webdav-renew", "a=2; b=1; c=1")
+            try require(await waitUntil { credentials.updateCount == 1 }, "a write is held")
+            var isSaved = true
+            let signIn = await seconds { isSaved = await model.saveCookieFromQR("a=new") }
+            try require(!isSaved && signIn < 8 && model.status == .failed("钥匙串正在等待确认，请先处理系统弹窗再试"), "the sign-in says so in time: \(signIn), \(model.status)")
+            try require(credentials.current == "a=1; b=1; c=1" && model.infuseBridgeRunning && !model.isBusy, "and everything is as before")
+            let signOut = await seconds { await model.forgetCredential() }
+            try require(signOut < 8 && credentials.current == "a=1; b=1; c=1" && model.infuseBridgeRunning && model.status == .failed("钥匙串正在等待确认，请先处理系统弹窗再试"), "so does signing out: \(signOut)")
+            credentials.release(gate)
+            try require(await waitUntil { credentials.current == "a=2; b=1; c=1" }, "the held write ends")
+            try require(await model.saveCookieFromQR("a=new"), "now it works")
+            try await Task.sleep(for: .milliseconds(1500))
+            try require(credentials.current == "a=new" && runtimeCookie(rig.paths.runtimeConfig) == "a=new", "nothing of the old account comes later")
+
+            // The engine renews the old account while it is being replaced.
+            try rig.renew("webdav-renew-on-stop", "a=late; d=late")
+            try require(await model.saveCookieFromQR("a=third"), "signed in again")
+            try rig.renew("webdav-renew", "a=fourth")
+            try require(await waitUntil { credentials.current == "a=fourth" }, "only the new account is renewed: \(credentials.current ?? "")")
+            try rig.renew("webdav-renew-on-stop", "a=late; d=late")
+            await model.forgetCredential()
+            try RuntimeConfiguration.write(obscuredCookie: RcloneObscure.obscure("a=later"), to: rig.paths.runtimeConfig)
+            try await Task.sleep(for: .milliseconds(1500))
+            try require(credentials.current == nil && !model.infuseBridgeActive, "after signing out nothing brings the login back")
+        }
+        try await with(RenewalRig(root, suite, "slow-quit")) { rig in
+            await rig.model.bootstrap()
+            let gate = rig.credentials.hold()
+            try rig.renew("webdav-renew-on-stop", "a=2; b=1; c=1")
+            let answer = Task {
+                _ = await waitUntil { rig.credentials.updateCount == 1 }
+                try? await Task.sleep(for: .milliseconds(700))
+                rig.credentials.release(gate)
+            }
+            let hasQuit = await rig.model.shutdownNow()
+            try require(hasQuit && rig.credentials.current == "a=2; b=1; c=1", "a quit waits for a write that takes a moment: \(rig.credentials.current ?? "")")
+            await answer.value
+        }
+        try await with(RenewalRig(root, suite, "stuck-quit")) { rig in
+            await rig.model.bootstrap()
+            let gate = rig.credentials.hold()
+            try rig.renew("webdav-renew-on-stop", "a=2; b=1; c=1")
+            var hasQuit = false
+            let quit = await seconds { hasQuit = await rig.model.shutdownNow() }
+            rig.credentials.release(gate)
+            try require(hasQuit && quit < 8 && rig.credentials.updateCount == 1 && rig.configurations.isEmpty, "a quit does not wait for macOS for ever: \(quit)")
+        }
+        print("PASS: sign-in, sign-out and quit are bounded while the Keychain waits, and an old account never comes back")
+
+        // What the window can say about a login that has ended, and about slow reads.
+        try await with(RenewalRig(root, suite, "state")) { rig in
+            let model = rig.model
+            await model.bootstrap()
+            try await rig.mount()
+            try rig.tell("webdav-says", "NOTICE: QuarkFS slow read: bps=120000")
+            try require(await waitUntil { model.isReadingSlowly } && model.readIssue == nil, "reads are slow, which is no failure")
+            try rig.tell("mount-says", "NOTICE: QuarkFS slow read: bps=130000")
+            try await Task.sleep(for: .milliseconds(1500))
+            try rig.tell("webdav-says", "NOTICE: QuarkFS read recovered: bps=900000")
+            try await Task.sleep(for: .milliseconds(1500))
+            try require(model.isReadingSlowly, "the other engine still is")
+            model.unmount()
+            try require(await waitUntil { model.status == .notMounted && !model.isReadingSlowly }, "not after it has stopped")
+            try rig.tell("webdav-says", "NOTICE: QuarkFS slow read: bps=120000")
+            try require(await waitUntil { model.isReadingSlowly }, "slow again")
+
+            try require(!model.isLoginExpired, "the login is good")
+            try rig.tell("webdav-says", "ERROR : x.mkv: quark HTTP error: http_status=401 status=401")
+            try require(await waitUntil { model.isLoginExpired } && model.readIssue == "夸克登录已失效，请在“组件与账号”中重新扫码", "until an engine says otherwise: \(model.readIssue ?? "")")
+            try rig.renew("webdav-renew", "a=bad; b=1; c=1")
+            try await Task.sleep(for: .milliseconds(1500))
+            try require(rig.credentials.current == "a=1; b=1; c=1", "its renewals are worth nothing")
+            model.showingLogin = true
+            try require(await model.saveCookieFromQR("a=new") && !model.showingLogin && !model.isLoginExpired && !model.isReadingSlowly && model.infuseBridgeRunning, "scanning again, without signing out, settles both")
+            try rig.tell("webdav-says", "ERROR : x.mkv: quark HTTP error: http_status=401 status=401")
+            try require(await waitUntil { model.isLoginExpired }, "ended again")
+            await model.disconnectInfuseBridge()
+            try require(!model.isLoginExpired, "no engine that runs says so")
+        }
+        print("PASS: expired login and slow reads appear, recover and go with their engine")
+    }
+
+    @MainActor private static func fake(_ rig: RenewalRig, busy: Bool) throws { try rig.fake.set(rig.fake.busyMarker, busy) }
+
     /// The engine's termination can be processed after unmount() has already
     /// finished, for example while macFUSE helpers still hold its output open.
     /// A deliberate unmount or cancel must still end as 未挂载.
@@ -802,7 +1064,7 @@ struct AppBehaviorChecks {
             try FileManager.default.removeItem(at: neverReady)
             await model.mount()
             try require(await waitUntil { model.status == .mounted }, "the simulated mount becomes ready")
-            try require(try runtimeConfigLines(paths).contains("user_agent = \(RuntimeConfiguration.quarkClientUserAgent)"),
+            try require(try runtimeConfigLines(paths, mount: true).contains("user_agent = \(RuntimeConfiguration.quarkClientUserAgent)"),
                         "Finder uses the same 1.2.2 file request profile as WebDAV")
             model.unmount()
             try require(await waitUntil { !model.isBusy && model.status != .unmounting }, "the unmount finishes")
@@ -1990,13 +2252,13 @@ struct AppBehaviorChecks {
     /// The literal identity the engine must send; kept here so a change to
     /// the production value is a deliberate, reviewed test change.
 
-    /// Mirrors EngineFixture.py `obscure -`.
-    static func fixtureObscured(_ cookie: String) -> String {
-        "fixture-obscured-" + cookie.utf8.map { String(format: "%02x", $0) }.joined()
+    /// The login that an engine finds in its configuration.
+    static func runtimeCookie(_ url: URL) -> String? {
+        RuntimeConfiguration.read(url).flatMap { try? RcloneObscure.reveal($0.obscuredCookie) }
     }
 
-    static func runtimeConfigLines(_ paths: AppPaths) throws -> [String] {
-        try String(contentsOf: paths.runtimeConfig, encoding: .utf8)
+    static func runtimeConfigLines(_ paths: AppPaths, mount: Bool = false) throws -> [String] {
+        try String(contentsOf: mount ? paths.mountRuntimeConfig : paths.runtimeConfig, encoding: .utf8)
             .split(separator: "\n", omittingEmptySubsequences: false)
             .dropLast() // The file ends with a newline.
             .map(String.init)

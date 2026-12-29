@@ -27,12 +27,17 @@ public final class SaveShareCookieHolder: @unchecked Sendable {
     private var account: String?
     private var status: (ContinuousClock.Instant, SaveShareStatusData)?
     private var writes: UInt64 = 0
-    public init() {}
+    /// The sign-in as it was given, without what the provider has renewed since.
+    private var installed: String?
+    /// What the provider has renewed, when it came, in nanoseconds since 1970, and for which sign-in.
+    package typealias Renewed = @Sendable (_ headers: [String], _ time: Int64, _ generation: UInt64) -> Void
+    private let renewed: Renewed
+    package init(renewed: @escaping Renewed = { _, _, _ in }) { self.renewed = renewed }
     public func install(_ cookie: String) { reset(cookie.isEmpty ? nil : cookie) }
     public func clear() { reset(nil) }
     private func reset(_ value: String?) {
         lock.lock(); defer { lock.unlock() }
-        cookie = value; generation &+= 1; account = nil; status = nil
+        cookie = value; installed = value; generation &+= 1; account = nil; status = nil
     }
     func snapshot() -> SaveShareSnapshot {
         lock.lock(); defer { lock.unlock() }
@@ -53,10 +58,26 @@ public final class SaveShareCookieHolder: @unchecked Sendable {
     }
     /// Also if it belongs to an earlier sign-in, which may be of the same account.
     func writeEnded() { lock.withLock { status = nil; writes &+= 1 } }
-    func merge(_ headers: [String], generation g: UInt64) {
+    package func merge(_ headers: [String], generation g: UInt64) {
         try? current(g) {
             guard let current = cookie else { return }
             cookie = Self.merging(current, headers: headers)
+        }
+        report(headers, generation: g)
+    }
+    /// For the app alone: a write keeps its renewals out of the shared cookie.
+    package func report(_ headers: [String], generation g: UInt64) {
+        guard !headers.isEmpty, (try? current(g, { cookie != nil })) == true else { return }
+        renewed(headers, Int64(clock_gettime_nsec_np(CLOCK_REALTIME)), g)
+    }
+    /// The sign-in that a report belongs to. Nil if there has been another one since.
+    package func held(_ g: UInt64) -> String? { try? current(g) { installed } }
+    /// What the app has renewed, here or elsewhere. It is the same sign-in: requests
+    /// under way go on. Does not bring back a sign-in that is not here.
+    package func renew(_ pairs: String) {
+        lock.withLock {
+            guard let current = cookie, !current.isEmpty else { return }
+            cookie = SaveShareCookieMerge.setting(SaveShareCookieMerge.changes(from: current, to: pairs), in: current)
         }
     }
 

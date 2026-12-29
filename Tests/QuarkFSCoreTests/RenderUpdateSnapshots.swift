@@ -8,6 +8,7 @@ private final class SnapshotCredentials: CredentialStoring, @unchecked Sendable 
     let signedIn: Bool
     init(signedIn: Bool = true) { self.signedIn = signedIn }
     func save(_ value: String) throws {}
+    func updateExisting(_ value: String) throws {}
     func contains() throws -> Bool { signedIn }
     func load() throws -> String? { signedIn ? "snapshot-only-cookie" : nil }
     func delete() throws {}

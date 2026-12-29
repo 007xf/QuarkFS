@@ -153,7 +153,10 @@ public struct AppPaths: Sendable {
     public let mountCacheDirectory: URL
     public let infuseCacheDirectory: URL
     public let runtimeDirectory: URL
+    /// Each engine rewrites the login in its own file; in a shared one they
+    /// would overwrite each other's renewals.
     public let runtimeConfig: URL
+    public let mountRuntimeConfig: URL
     public let webDAVEngineRecord: URL
     public let logFile: URL
     public let webDAVLogFile: URL
@@ -171,6 +174,7 @@ public struct AppPaths: Sendable {
         infuseCacheDirectory = cacheDirectory.appendingPathComponent("Infuse", isDirectory: true)
         runtimeDirectory = base.appendingPathComponent("Runtime", isDirectory: true)
         runtimeConfig = runtimeDirectory.appendingPathComponent("rclone.conf")
+        mountRuntimeConfig = runtimeDirectory.appendingPathComponent("rclone-mount.conf")
         webDAVEngineRecord = runtimeDirectory.appendingPathComponent("WebDAV-engine.json")
         logFile = base.appendingPathComponent("QuarkFS.log")
         webDAVLogFile = base.appendingPathComponent("Infuse-WebDAV.log")

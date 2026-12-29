@@ -7,19 +7,62 @@ import signal
 import subprocess
 from pathlib import Path
 import sys
+import threading
 import time
 
 args = sys.argv[1:]
+
+
+def fixture_state(name):
+    """Stands in for a login that Quark renews, and for the lines about it."""
+    config = Path(args[args.index("--config") + 1])
+    log = Path(args[args.index("--log-file") + 1])
+    support = config.parent.parent
+    with open(support / "engine-arguments", "a") as seen:
+        seen.write("\n".join(args) + "\n")
+
+    def take(marker):
+        # The checks publish a marker by renaming, so it is complete when it is seen.
+        marker = support / f"{name}-{marker}"
+        if not marker.exists():
+            return None
+        text = marker.read_text()
+        marker.unlink()
+        return text
+
+    def save(obscured):
+        # Like rclone's config file: a temporary file, a backup, and two renames.
+        temporary, backup = Path(f"{config}7001"), Path(f"{config}.old7002")
+        temporary.write_text(f"[quark]\ntype = quark\ncookie = {obscured}\nuser_agent = fixture\n\n")
+        temporary.chmod(0o600)
+        if config.exists():
+            config.rename(backup)
+        temporary.rename(config)
+        backup.unlink(missing_ok=True)
+
+    def step():
+        if (obscured := take("renew")) is not None:
+            save(obscured)
+        if (line := take("says")) is not None:
+            with open(log, "a") as out:
+                out.write(time.strftime("%Y/%m/%d %H:%M:%S ") + line + "\n")
+
+    def last():
+        if (obscured := take("renew-on-stop")) is not None:
+            save(obscured)
+            # What a killed engine leaves beside it.
+            Path(f"{config}7003").write_text(obscured)
+            Path(f"{config}.old7004").write_text(obscured)
+
+    return step, last
+
+
 if args == ["version"]:
     print("rclone test fixture")
 elif args == ["help", "backends"]:
     print("quark")
 elif args == ["cmount", "--help"] or args == ["nfsmount", "--help"]:
     print("test fixture")
-elif args == ["obscure", "-"]:
-    # Derived from the input, so a stale or wrong cookie in the runtime
-    # configuration is visible to the behaviour checks.
-    print("fixture-obscured-" + sys.stdin.read().strip().encode().hex())
 elif args[:2] == ["cmount", "quark:"] and (Path(args[args.index("--config") + 1]).parent.parent / "fake-mount-table").exists():
     # Simulated mount for the fake /sbin/mount table used by AppBehaviorChecks.
     support = Path(args[args.index("--config") + 1]).parent.parent
@@ -36,7 +79,10 @@ elif args[:2] == ["cmount", "quark:"] and (Path(args[args.index("--config") + 1]
         # (Process.terminate() signals the engine's whole process group.)
         subprocess.Popen(["/bin/sleep", "1.5"], start_new_session=True)
 
+    step, last = fixture_state("mount")
+
     def unmount_and_exit(*_):
+        last()
         if table.exists():
             table.write_text("".join(entry for entry in table.read_text().splitlines(True) if entry != line))
         os._exit(143)
@@ -51,7 +97,9 @@ elif args[:2] == ["cmount", "quark:"] and (Path(args[args.index("--config") + 1]
         mounted = True
     while True:
         time.sleep(0.1)
+        step()
         if mounted and line not in table.read_text().splitlines(True):
+            last()
             sys.exit(0)  # Unmounted by umount; the real engine exits too.
 elif args[:2] == ["cmount", "quark:"] and os.environ.get("QUARKFS_TEST_REAL_ENGINE_PATH"):
     # Opt-in local-only integration: forward the production mount options to
@@ -83,8 +131,17 @@ elif "webdav" in args:
         state = "cache-present" if crash_sample.exists() else "cache-missing"
         (support / "webdav-crash-cache-at-start").write_text(state)
     cache_handle = open(cache_file, "w")
+    step, last = fixture_state("webdav")
+
+    def watch():
+        while True:
+            step()
+            time.sleep(0.05)
+
+    threading.Thread(target=watch, daemon=True).start()
 
     def stop(*_):
+        last()
         state = "cache-present" if cache_file.exists() else "cache-missing"
         (support / "webdav-stop-observation").write_text(state)
         if (support / "webdav-slow-stop").exists():
