@@ -32,7 +32,7 @@ _连接概览。用示例数据在原生窗口中离屏渲染，未使用真实�
 
 ### 直接使用发布包
 
-1. 从 [v2.1.1 发行页](https://github.com/007xf/QuarkFS/releases/tag/v2.1.1) 下载 `QuarkFS-2.1.1-macOS-arm64.zip` 和同名 `.sha256` 文件，在同一目录执行 `shasum -a 256 -c QuarkFS-2.1.0-macOS-arm64.zip.sha256`。校验不一致时不要安装。
+1. 从 [v2.1.1 发行页](https://github.com/007xf/QuarkFS/releases/tag/v2.1.1) 下载 `QuarkFS-2.1.1-macOS-arm64.zip` 和同名 `.sha256` 文件，在同一目录执行 `shasum -a 256 -c QuarkFS-2.1.1-macOS-arm64.zip.sha256`。校验不一致时不要安装。
 2. 如果是升级，先停止播放、在 QuarkFS 中卸载磁盘并**退出应用**。解压后将 `QuarkFS.app` 拖进“应用程序”，替换同名旧版。旧版只保留 ZIP，避免 Spotlight 出现多个入口。
 3. 本包为 **ad-hoc 签名，未使用 Apple Developer ID 签名或公证**。仅在确认来源可信、校验通过后操作：若首次打开被系统阻止，macOS 15 及以后可到“系统设置 → 隐私与安全性”查看是否有“仍要打开”；macOS 14 可在 Finder 中按住 Control 点按应用，选择“打开”。
 4. 在“连接概览”点“扫码登录”，用夸克 App 扫码并确认。其他登录方式在“组件与账号”。登录凭据保存在 macOS 钥匙串中，请勿分享 Cookie 或复制出的连接信息。

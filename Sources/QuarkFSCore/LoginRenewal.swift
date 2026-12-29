@@ -27,7 +27,7 @@ public final class LoginRenewal {
     /// What an engine's file said the last time: only what differs from it is a renewal.
     private struct Source {
         let config: URL, tail: EngineLogTail
-        var stamp: RuntimeConfiguration.Stamp?, cookie: String
+        var stamp: RuntimeConfiguration.Stamp?, obscured: String
     }
 
     /// Items that others do not have yet, as `name=value; name=value`.
@@ -39,11 +39,15 @@ public final class LoginRenewal {
     private var sources = [Engine: Source]()
     /// When the value of each name was made, in nanoseconds.
     private var accepted = [String: Int64]()
+    /// An engine that is gone has said that the login, as it is here, has ended.
+    private var hasEnded = false
 
     private let store: any CredentialStoring, timing: Timing
     /// Counts the accounts: what belongs to an earlier one is dropped.
     private var epoch = 0
     private var isDirty = false, isWriting = false, isPaused = false, isHeldBack = false, isBlocked = false, isRetryUsed = false
+    /// The last chance came during a write: if that fails, there is one more.
+    private var isLastTryDue = false
     private var retryTimer: Task<Void, Never>?
     private var lastLog: ContinuousClock.Instant?
     private var issue: LoginSaveIssue? { didSet { if issue != oldValue { issueChanged(issue) } } }
@@ -54,7 +58,7 @@ public final class LoginRenewal {
     }
 
     public var cookie: String? { obscured.flatMap { try? RcloneObscure.reveal($0) } }
-    public var isLoginExpired: Bool { sources.values.contains { $0.tail.isLoginExpired } }
+    public var isLoginExpired: Bool { hasEnded || sources.values.contains { $0.tail.isLoginExpired } }
     public var isReadingSlowly: Bool { sources.values.contains { $0.tail.isReadingSlowly } }
 
     /// Takes over what the Keychain has.
@@ -65,9 +69,14 @@ public final class LoginRenewal {
     /// Writes the engine's configuration. Nothing may wait between this and the
     /// start of the process, or it would start with a login that is old by then.
     public func start(_ engine: Engine, config: URL, tail: EngineLogTail) throws {
-        guard let obscured, let cookie else { throw RcloneObscureError.invalidText }
+        guard let obscured else { throw RcloneObscureError.invalidText }
         try RuntimeConfiguration.write(obscuredCookie: obscured, to: config)
-        sources[engine] = Source(config: config, tail: tail, stamp: RuntimeConfiguration.stamp(of: config), cookie: cookie)
+        sources[engine] = Source(config: config, tail: tail, stamp: RuntimeConfiguration.stamp(of: config), obscured: obscured)
+    }
+
+    /// The engine has reached Quark with this login.
+    public func works(_ engine: Engine) {
+        if sources[engine]?.tail.isLoginExpired == false { hasEnded = false }
     }
 
     /// Cheap as long as the engine has not written its file again.
@@ -76,13 +85,15 @@ public final class LoginRenewal {
               RuntimeConfiguration.stamp(of: source.config) != source.stamp,
               // Between two renames of the engine there is no file. The next round finds it.
               let file = RuntimeConfiguration.read(source.config),
-              let cookie = try? RcloneObscure.reveal(file.obscuredCookie) else { return }
-        let changes = SaveShareCookieMerge.changes(from: source.cookie, to: cookie)
-        // Also if something newer is here already: it is not a renewal a second time.
+              let before = try? RcloneObscure.reveal(source.obscured), let cookie = try? RcloneObscure.reveal(file.obscuredCookie) else { return }
+        let changes = SaveShareCookieMerge.changes(from: before, to: cookie)
+        guard accept(changes, at: file.stamp.modified) else { return }
+        // Quark does not renew what it has refused.
+        if !changes.isEmpty { hasEnded = false }
+        // Also if something newer was here already: it is not a renewal a second time.
         source.stamp = file.stamp
-        source.cookie = cookie
+        source.obscured = file.obscuredCookie
         sources[engine] = source
-        accept(changes, at: file.stamp.modified)
     }
 
     /// The engine has ended, or did not start. Reads its last renewal at once,
@@ -91,6 +102,10 @@ public final class LoginRenewal {
         guard let source = sources[engine] else { return }
         // Nobody reads the log any more, and it may say that the login has ended.
         _ = source.tail.readNewLines()
+        // Not if a value of the refused login has been replaced here since.
+        if source.tail.isLoginExpired, let cookie, let refused = try? RcloneObscure.reveal(source.obscured),
+           SaveShareCookieMerge.changes(from: cookie, to: refused).isEmpty { hasEnded = true }
+        RuntimeConfiguration.restore(at: source.config)
         poll(engine)
         sources[engine] = nil
         RuntimeConfiguration.remove(at: source.config)
@@ -109,14 +124,18 @@ public final class LoginRenewal {
         accept(items, at: time, tellAll: true)
     }
 
-    private func accept(_ items: [SaveShareCookieMerge.Item], at time: Int64, tellAll: Bool = false) {
-        guard let cookie else { return }
+    /// False if nothing could be taken over; then nothing has changed here.
+    @discardableResult
+    private func accept(_ items: [SaveShareCookieMerge.Item], at time: Int64, tellAll: Bool = false) -> Bool {
+        guard let cookie else { return false }
         let new = items.filter { time >= accepted[$0.name] ?? .min }
-        for item in new { accepted[item.name] = time }
         let merged = SaveShareCookieMerge.setting(new, in: cookie)
         let changes = SaveShareCookieMerge.changes(from: cookie, to: merged)
         // A new start value of the cipher is no change.
-        if !changes.isEmpty, let value = try? RcloneObscure.obscure(merged) {
+        let value = changes.isEmpty ? obscured : try? RcloneObscure.obscure(merged)
+        guard let value else { return false }
+        for item in new { accepted[item.name] = time }
+        if !changes.isEmpty {
             obscured = value
             isDirty = true
             if retryTimer == nil { isRetryUsed = false }
@@ -125,6 +144,7 @@ public final class LoginRenewal {
         let names = Set(items.map(\.name))
         let told = tellAll ? SaveShareCookieMerge.changes(from: "", to: merged).filter { names.contains($0.name) } : changes
         if !told.isEmpty { changed(told.map(\.pair).joined(separator: "; ")) }
+        return true
     }
 
     // MARK: - Keychain
@@ -160,7 +180,7 @@ public final class LoginRenewal {
         sources = [:]
         accepted = [:]
         cancelRetry()
-        (isDirty, isPaused, isHeldBack, isBlocked, isRetryUsed) = (false, false, false, false, false)
+        (isDirty, isPaused, isHeldBack, isBlocked, isRetryUsed, isLastTryDue, hasEnded) = (false, false, false, false, false, false, false)
         issue = nil
     }
 
@@ -178,7 +198,8 @@ public final class LoginRenewal {
     }
 
     private func write(evenBeforeRetry: Bool = false) {
-        guard isDirty, !isBlocked, !isWriting, let obscured, evenBeforeRetry || retryTimer == nil else { return }
+        guard isDirty, !isBlocked, let obscured, evenBeforeRetry || retryTimer == nil else { return }
+        guard !isWriting else { isLastTryDue = isLastTryDue || evenBeforeRetry; return }
         guard !isPaused else { isHeldBack = true; return }
         isWriting = true
         let epoch = epoch, store = store
@@ -193,6 +214,8 @@ public final class LoginRenewal {
     private func ended(_ result: Result<Void, any Error>, of value: String, _ epoch: Int) {
         isWriting = false
         guard epoch == self.epoch else { return write() }
+        let isLastTryDue = isLastTryDue
+        self.isLastTryDue = false
         switch result {
         case .success:
             cancelRetry()
@@ -221,6 +244,7 @@ public final class LoginRenewal {
                     write()
                 }
             }
+            if isLastTryDue { write(evenBeforeRetry: true) }
         }
     }
 

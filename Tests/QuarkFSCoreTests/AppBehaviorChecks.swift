@@ -945,12 +945,14 @@ struct AppBehaviorChecks {
             let gate = credentials.hold()
             try rig.renew("webdav-renew", "a=2; b=1; c=1")
             try require(await waitUntil { credentials.updateCount == 1 }, "a write is held")
+            let bridge = model.infuseBridgeProcessIdentifier
             var isSaved = true
             let signIn = await seconds { isSaved = await model.saveCookieFromQR("a=new") }
             try require(!isSaved && signIn < 8 && model.status == .failed("钥匙串正在等待确认，请先处理系统弹窗再试"), "the sign-in says so in time: \(signIn), \(model.status)")
             try require(credentials.current == "a=1; b=1; c=1" && model.infuseBridgeRunning && !model.isBusy, "and everything is as before")
             let signOut = await seconds { await model.forgetCredential() }
             try require(signOut < 8 && credentials.current == "a=1; b=1; c=1" && model.infuseBridgeRunning && model.status == .failed("钥匙串正在等待确认，请先处理系统弹窗再试"), "so does signing out: \(signOut)")
+            try require(bridge != nil && model.infuseBridgeProcessIdentifier == bridge && (try String(contentsOf: rig.file("webdav-start-count"), encoding: .utf8)) == "1", "and playback goes on")
             credentials.release(gate)
             try require(await waitUntil { credentials.current == "a=2; b=1; c=1" }, "the held write ends")
             try require(await model.saveCookieFromQR("a=new"), "now it works")
@@ -1009,7 +1011,9 @@ struct AppBehaviorChecks {
             try rig.tell("webdav-says", "NOTICE: QuarkFS slow read: bps=120000")
             try require(await waitUntil { model.isReadingSlowly }, "slow again")
 
-            try require(!model.isLoginExpired, "the login is good")
+            try rig.tell("webdav-says", "ERROR : x.mkv: quark content http_status=401")
+            try await Task.sleep(for: .milliseconds(1500))
+            try require(!model.isLoginExpired && model.readIssue == nil && model.infuseBridgeDetail.hasPrefix("已就绪"), "the login is good, although a link was refused: \(model.readIssue ?? ""), \(model.infuseBridgeDetail)")
             try rig.tell("webdav-says", "ERROR : x.mkv: quark HTTP error: http_status=401 status=401")
             try require(await waitUntil { model.isLoginExpired } && model.readIssue == "夸克登录已失效，请在“组件与账号”中重新扫码", "until an engine says otherwise: \(model.readIssue ?? "")")
             try rig.renew("webdav-renew", "a=bad; b=1; c=1")
@@ -1020,9 +1024,16 @@ struct AppBehaviorChecks {
             try rig.tell("webdav-says", "ERROR : x.mkv: quark HTTP error: http_status=401 status=401")
             try require(await waitUntil { model.isLoginExpired }, "ended again")
             await model.disconnectInfuseBridge()
-            try require(!model.isLoginExpired, "no engine that runs says so")
+            try require(model.isLoginExpired, "also when no engine runs")
+            try await rig.mount()
+            try await Task.sleep(for: .milliseconds(1500))
+            try require(model.isLoginExpired, "a disk that appears proves nothing")
+            model.unmount()
+            try require(await waitUntil { model.status == .notMounted } && model.isLoginExpired, "nor does its end")
+            await model.restartInfuseBridge()
+            try require(model.infuseBridgeRunning && !model.isLoginExpired, "until one has listed the drive")
         }
-        print("PASS: expired login and slow reads appear, recover and go with their engine")
+        print("PASS: an expired login stays until the next sign-in or an engine that has listed the drive, slow reads go with their engine")
     }
 
     @MainActor private static func fake(_ rig: RenewalRig, busy: Bool) throws { try rig.fake.set(rig.fake.busyMarker, busy) }

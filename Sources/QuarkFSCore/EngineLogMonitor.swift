@@ -28,26 +28,23 @@ public enum EngineIssue: Hashable, Sendable {
         }
     }
 
-    /// A filename such as "require login.mkv" is not an engine error.
-    private static func message(of line: String, file: String?) -> String {
-        guard file != nil, let marker = line.range(of: " : "),
-              let end = line[marker.upperBound...].range(of: ": ") else { return line.lowercased() }
-        return line[end.upperBound...].lowercased()
-    }
-
-    /// Whether Quark itself has refused the login. The content host answers 401
-    /// also when only a link is too old: the engine then asks for a new link,
-    /// and that is refused as well if the login has ended.
-    static func hasEndedLogin(_ line: String) -> Bool {
-        classify(line) == .loginExpired
-            && !hasToken("quark content http_status=401", in: message(of: line, file: fileName(in: line)))
-    }
-
     public static func classify(_ line: String) -> EngineIssue? {
-        let file = fileName(in: line), lowercased = message(of: line, file: file)
+        // A filename such as "require login.mkv" is not an engine error.
+        let file = fileName(in: line)
+        let lowercased: String
+        if file != nil, let marker = line.range(of: " : "),
+           let end = line[marker.upperBound...].range(of: ": ") {
+            lowercased = line[end.upperBound...].lowercased()
+        } else {
+            lowercased = line.lowercased()
+        }
+        // The content host answers 401 also when only a link is too old. The
+        // engine then asks Quark for a new link, and that is refused as well
+        // if the login has ended.
+        let isRefusedLink = hasToken("quark content http_status=401", in: lowercased)
         // A session expiry or a rate limit ends a link retry sequence,
         // even when the provider repeats the previous size code.
-        if lowercased.contains("require login") || hasToken("http_status=401", in: lowercased)
+        if lowercased.contains("require login") || !isRefusedLink && hasToken("http_status=401", in: lowercased)
             || hasToken("code=31001", in: lowercased) || hasToken("quark api error: status=401", in: lowercased) {
             return .loginExpired
         }
@@ -204,7 +201,7 @@ public final class EngineLogTail: @unchecked Sendable {
             .map(String.init)
         for line in lines {
             if let speed = EngineReadSpeed.classify(line) { isSlow = speed == .slow }
-            if EngineIssue.hasEndedLogin(line) { hasLoginExpired = true }
+            if EngineIssue.classify(line) == .loginExpired { hasLoginExpired = true }
         }
         return lines
     }

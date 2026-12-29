@@ -992,7 +992,7 @@ final class AppModel: ObservableObject {
         }
         operationBusy = true
         defer { operationBusy = false }
-        // Before the stop, which can bring a last renewal.
+        // No write begins from here on, not even for the last renewal at the stop.
         renewal.pause()
         defer { renewal.resume() }
         let wasRunning = infuseBridgeRunning
@@ -1003,14 +1003,14 @@ final class AppModel: ObservableObject {
             await Task { @MainActor in await self.startInfuseBridge() }.value
         }
         do {
-            guard await stopInfuseBridge() else {
-                status = .failed("登录信息尚未保存：无法停止本机连接，请重试")
+            // A write that macOS holds back would replace the new login later.
+            // Before the stop, so that a refusal does not interrupt playback.
+            guard await renewal.writeEnded() else {
+                reportWaitingKeychain()
                 return false
             }
-            // A write that macOS holds back would replace the new login later.
-            guard await renewal.writeEnded() else {
-                if wasRunning && !isShuttingDown { await startCommittedBridge() }
-                reportWaitingKeychain()
+            guard await stopInfuseBridge() else {
+                status = .failed("登录信息尚未保存：无法停止本机连接，请重试")
                 return false
             }
             guard !Task.isCancelled, !isShuttingDown else {
@@ -1063,12 +1063,11 @@ final class AppModel: ObservableObject {
         defer { renewal.resume() }
         let wasRunning = infuseBridgeRunning
         do {
-            guard await stopInfuseBridge() else { return }
             guard await renewal.writeEnded() else {
-                if wasRunning { await startInfuseBridge() }
                 reportWaitingKeychain()
                 return
             }
+            guard await stopInfuseBridge() else { return }
             try credentialStore.delete()
             invalidatePreflight()
             forgetRenewedLogin()
@@ -1460,6 +1459,10 @@ final class AppModel: ObservableObject {
             switch isCurrent() && !Task.isCancelled ? result : .cancelled {
             case .ready:
                 infuseBridgeRunning = true
+                // The check has listed the drive, so Quark takes this login. A
+                // disk that appears does not show that: its engine asks later.
+                renewal.works(.bridge)
+                updateLoginState()
                 saveShare?.use(record)
                 infuseBridgeDetail = "已就绪 · 127.0.0.1:\(bridgeSettings.infusePort)"
                 appendLog("Infuse 本机连接已通过目录读取检查")
@@ -1633,7 +1636,9 @@ final class AppModel: ObservableObject {
                 return false
             }
         }
-        // Nothing refuses the quit from here on.
+        // Nothing refuses the quit from here on. What the save-share entry has
+        // received so far already waits for this actor, and comes first.
+        await Task.yield()
         await renewal.settle()
         RuntimeConfiguration.remove(at: paths.runtimeConfig)
         RuntimeConfiguration.remove(at: paths.mountRuntimeConfig)

@@ -32,7 +32,7 @@ Use only files you are authorised to read. QuarkFS reports provider limits, incl
 
 ### Use the release package
 
-1. From [v2.1.1](https://github.com/007xf/QuarkFS/releases/tag/v2.1.1), download `QuarkFS-2.1.1-macOS-arm64.zip` and its `.sha256` file into the same folder. Run `shasum -a 256 -c QuarkFS-2.1.0-macOS-arm64.zip.sha256` there before installing. Stop if the checksum does not match.
+1. From [v2.1.1](https://github.com/007xf/QuarkFS/releases/tag/v2.1.1), download `QuarkFS-2.1.1-macOS-arm64.zip` and its `.sha256` file into the same folder. Run `shasum -a 256 -c QuarkFS-2.1.1-macOS-arm64.zip.sha256` there before installing. Stop if the checksum does not match.
 2. Upgrading? Stop playback, unmount in QuarkFS, then **quit** the app. Unzip and move `QuarkFS.app` into Applications, replacing the old copy. Keep backups zipped so Spotlight finds only one app.
 3. The app is **ad-hoc signed, not Developer ID signed or notarized**. If you trust and have verified the release but Gatekeeper blocks it, try opening once. On macOS 15 or later, use System Settings → Privacy & Security → **Open Anyway** if offered. On macOS 14, Control-click the app in Finder and choose Open.
 4. Open `连接概览` → `扫码登录` and confirm in the Quark app on your phone. For other login options, see `组件与账号`. Login information is stored in the macOS Keychain. Do not share your login Cookie or copied connection details.

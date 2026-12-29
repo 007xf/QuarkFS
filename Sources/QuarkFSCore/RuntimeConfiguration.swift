@@ -111,6 +111,27 @@ public enum RuntimeConfiguration {
         return nil
     }
 
+    /// Puts the newest whole file in place if the engine was killed in the
+    /// middle of a save. It writes a new file, and then renames both.
+    static func restore(at url: URL) {
+        let whole = ([url] + leftBehind(at: url)).compactMap { file in read(file).map { (url: file, time: $0.stamp.modified) } }
+        guard let newest = whole.max(by: { $0.time < $1.time }), newest.url != url else { return }
+        _ = Darwin.rename(newest.url.path, url.path)
+    }
+
+    /// `<name><digits>` and `<name>.old<digits>`, as the engine names its files while it saves.
+    private static func leftBehind(at url: URL) -> [URL] {
+        let directory = url.deletingLastPathComponent(), own = url.lastPathComponent
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        return names.filter { name in
+            [own, own + ".old"].contains { prefix in
+                guard name.hasPrefix(prefix) else { return false }
+                let digits = name.utf8.dropFirst(prefix.utf8.count)
+                return !digits.isEmpty && digits.allSatisfy { (48...57).contains($0) }
+            }
+        }.map(directory.appendingPathComponent)
+    }
+
     /// Removes `url`, what the engine leaves beside it when it is killed while
     /// saving (`<name><digits>`, `<name>.old<digits>`), and any leftover
     /// `.rclone-*.tmp` temporary files in the same runtime directory (for
@@ -121,15 +142,8 @@ public enum RuntimeConfiguration {
         guard let entries = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else {
             return
         }
-        let own = url.lastPathComponent
-        func isEngineFile(_ name: String) -> Bool {
-            [own, own + ".old"].contains { prefix in
-                guard name.hasPrefix(prefix) else { return false }
-                let digits = name.utf8.dropFirst(prefix.utf8.count)
-                return !digits.isEmpty && digits.allSatisfy { (48...57).contains($0) }
-            }
-        }
-        for name in entries where name.hasPrefix(".rclone-") && name.hasSuffix(".tmp") || isEngineFile(name) {
+        for left in leftBehind(at: url) { _ = Darwin.unlink(left.path) }
+        for name in entries where name.hasPrefix(".rclone-") && name.hasSuffix(".tmp") {
             _ = Darwin.unlink(directory.appendingPathComponent(name).path)
         }
     }

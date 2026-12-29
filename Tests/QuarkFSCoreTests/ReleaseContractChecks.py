@@ -50,6 +50,10 @@ for f, header in [
     ("05 更新记录.md", f"# QuarkFS {version}（构建 {build}）")
 ]:
     require(header in (REPO / f).read_text(encoding="utf-8").splitlines(), f"release notes/plist mismatch: {f}")
+for f in ("README.md", "README.zh-CN.md", "02 安装与使用.md"):
+    # The download and the checksum command next to it name the same file.
+    named = set(re.findall(r"QuarkFS-([0-9.]+)-macOS-arm64\.zip", (REPO / f).read_text(encoding="utf-8")))
+    require(named == {version}, f"another version's download: {f}: {sorted(named)}")
 if len(sys.argv) > 1:
     require(len(sys.argv) == 2, "expected at most one app path")
     app = Path(sys.argv[1])

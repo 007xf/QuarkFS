@@ -359,7 +359,8 @@ private struct MenuBarContent: View {
         Text("Infuse · \(model.infuseBridgeDetail)")
         if let issue = model.readIssue {
             Text("最近问题 · \(issue)")
-        } else if model.isReadingSlowly {
+        }
+        if model.isReadingSlowly, !model.isLoginExpired {
             Text(ContentView.slowReadNotice)
         }
         Button(model.infuseBridgeActive ? "停止 Infuse 连接" : "启动 Infuse 连接",

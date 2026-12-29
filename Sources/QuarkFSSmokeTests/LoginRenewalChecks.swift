@@ -6,6 +6,7 @@ import Security
 /// The login that Quark renews while the app runs: how it gets out of the
 /// engines' files and the save-share answers, and into the Keychain. All values are made up.
 private func expect(_ ok: Bool, _ label: String) throws { if !ok { throw ProviderCheck(label) } }
+private struct Skipped: Error { let reason: String }
 
 /// A Keychain item that can refuse or take its time.
 private final class Item: CredentialStoring, @unchecked Sendable {
@@ -104,7 +105,7 @@ private func pause(_ milliseconds: Int) async { try? await Task.sleep(for: .mill
 
 @MainActor private func checkRealEngine(_ base: URL) async throws {
     let engine = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(".build/engine/rclone")
-    guard FileManager.default.isExecutableFile(atPath: engine.path) else { return print("SKIP: no engine to compare the login format with") }
+    guard FileManager.default.isExecutableFile(atPath: engine.path) else { throw Skipped(reason: "no engine to compare the login format with") }
     let text = "sid=made-up==; q=\"x y\"; " + String(repeating: "z", count: 90)
     let theirs = try ProcessRunner.run(executable: engine, arguments: ["obscure", "-"], input: Data((text + "\n").utf8))
     try expect(theirs.status == 0, "the engine obscures")
@@ -204,6 +205,23 @@ private func pause(_ milliseconds: Int) async { try? await Task.sleep(for: .mill
     try rig.start(.bridge)
     try expect(try RuntimeConfiguration.read(rig.config(.bridge)).map { try RcloneObscure.reveal($0.obscuredCookie) } == rig.cookie, "a restarted engine gets the newest")
 
+    // Killed in the middle of a save: before its two renames, between them, or after them. The next file may be cut off.
+    for (current, next, isComplete, newest) in [("", "72", true, "a=3; b=1; c=1"), (".old71", "72", true, "a=3; b=1; c=1"),
+                                                (".old71", "72", false, "a=2; b=1; c=1"), (".old71", "", true, "a=3; b=1; c=1")] {
+        let killed = try Rig(base), config = killed.config(.bridge)
+        func file(_ suffix: String) -> URL { URL(fileURLWithPath: config.path + suffix) }
+        try killed.start(.bridge)
+        try killed.engine(.bridge, has: "a=3; b=1; c=1", at: 2)
+        try FileManager.default.moveItem(at: config, to: file("-next"))
+        try killed.engine(.bridge, has: "a=2; b=1; c=1", at: 1)
+        if !current.isEmpty { try FileManager.default.moveItem(at: config, to: file(current)) }
+        try FileManager.default.moveItem(at: file("-next"), to: file(next))
+        if !isComplete { try Data("[quark]\ntype = quark\ncookie = cut".utf8).write(to: file(next)) }
+        killed.renewal.finish(.bridge)
+        try expect(killed.cookie == newest, "the newest whole file counts: \(killed.cookie ?? "")")
+        try expect(try FileManager.default.contentsOfDirectory(atPath: killed.folder.path).isEmpty, "and nothing is left")
+    }
+
     // The same content with another start value is no change.
     try expect(await soon { rig.item.current == rig.cookie }, "stored")
     let writes = rig.item.tried.count, obscured = rig.renewal.obscured
@@ -221,16 +239,47 @@ private func pause(_ milliseconds: Int) async { try? await Task.sleep(for: .mill
     try rig.engine(.bridge, has: "a=bad; b=1; c=1")
     rig.renewal.finish(.bridge)
     try expect(rig.cookie == "a=1; b=1; c=1", "a login that has ended renews nothing: \(rig.cookie ?? "")")
-    try expect(!rig.renewal.isLoginExpired, "an engine that has stopped says nothing any more")
+    try expect(rig.renewal.isLoginExpired, "a login that has ended stays so when the engine has stopped")
     let tail = EngineLogTail(url: rig.log(.mount))
     try rig.renewal.start(.mount, config: rig.config(.mount), tail: tail)
+    try expect(rig.renewal.isLoginExpired, "a start proves nothing")
+    rig.renewal.works(.mount)
+    try expect(!rig.renewal.isLoginExpired, "an engine that works with it does")
     try rig.engine(.mount, says: "ERROR : quark API error: status=401")
     _ = tail.readNewLines()
     try rig.engine(.mount, has: "a=bad; b=1; c=1")
     rig.renewal.poll(.mount)
+    rig.renewal.works(.mount)
     try expect(rig.renewal.isLoginExpired && rig.cookie == "a=1; b=1; c=1", "while it runs too")
     rig.renewal.forget()
     try expect(!rig.renewal.isLoginExpired, "until the next sign-in")
+
+    // Refused with an older login than the one here: that says nothing about this one.
+    let two = try Rig(base)
+    try two.start(.bridge, .mount)
+    try two.engine(.bridge, has: "a=2; b=1; c=1", at: 1)
+    two.renewal.poll(.bridge)
+    try two.engine(.mount, says: "ERROR : quark API error: status=401")
+    two.renewal.finish(.mount)
+    try expect(!two.renewal.isLoginExpired, "the login here is newer than the refused one")
+    try two.start(.mount)
+    try two.engine(.mount, says: "ERROR : quark API error: status=401")
+    two.renewal.finish(.mount)
+    try expect(two.renewal.isLoginExpired, "refused as it is")
+    two.renewal.poll(.bridge)
+    try expect(two.renewal.isLoginExpired, "an engine without news changes nothing")
+    try two.engine(.bridge, has: "a=3; b=1; c=1", at: 2)
+    two.renewal.poll(.bridge)
+    try expect(!two.renewal.isLoginExpired && two.cookie == "a=3; b=1; c=1", "a renewal does")
+
+    // Quark has taken a name away before, which the app keeps, and the names have another order.
+    let fewer = try Rig(base)
+    try fewer.start(.bridge)
+    try fewer.engine(.bridge, has: "b=1; a=1")
+    fewer.renewal.poll(.bridge)
+    try fewer.engine(.bridge, says: "ERROR : quark API error: status=401")
+    fewer.renewal.finish(.bridge)
+    try expect(fewer.renewal.isLoginExpired && fewer.cookie == "a=1; b=1; c=1", "it is still the login that was refused")
 
     // The content host says the same when only a link is too old.
     let link = try Rig(base), linkTail = EngineLogTail(url: link.log(.bridge))
@@ -317,6 +366,21 @@ private func pause(_ milliseconds: Int) async { try? await Task.sleep(for: .mill
     rig.item.answer(errSecSuccess)
     rig.renewal.retry(); rig.renewal.retry()
     try expect(await soon { rig.issues.last == .some(nil) } && rig.item.current == "a=3; b=1; c=1" && rig.item.tried.count == 5 && rig.logged == 1, "the user's own try works, a double click is one: \(rig.item.tried.count)")
+
+    // A write is under way when the last renewal comes and the app quits. It fails.
+    for (status, newest) in [(errSecIO, "a=3; b=1; c=1"), (errSecUserCanceled, "a=1; b=1; c=1")] {
+        let rig = try Rig(base, wait: .seconds(10)), gate = rig.item.hold()
+        rig.item.answer(status)
+        rig.renewal.receive(["a=2"], at: Rig.nanoseconds(1), held: "")
+        try expect(await soon { rig.item.tried.count == 1 }, "a write has begun")
+        rig.item.answer(errSecSuccess)
+        rig.renewal.receive(["a=3"], at: Rig.nanoseconds(2), held: "")
+        let release = Task { await pause(50); rig.item.release(gate) }
+        await rig.renewal.settle()
+        await release.value
+        try expect(rig.item.current == newest, "the newest is tried before the end, unless macOS has refused: \(status), \(rig.item.tried)")
+        try expect(rig.item.tried.count == (status == errSecIO ? 2 : 1), "once: \(rig.item.tried.count)")
+    }
 
     for status in [errSecUserCanceled, errSecAuthFailed, errSecInteractionNotAllowed, errSecInteractionRequired, errSecNoAccessForItem, errSecItemNotFound] {
         let rig = try Rig(base, retry: .milliseconds(30))
@@ -460,7 +524,9 @@ private func pause(_ milliseconds: Int) async { try? await Task.sleep(for: .mill
     ]
     var failed = [String]()
     for (name, check) in groups {
-        do { try await check(base); print("PASS: login renewal / \(name)") } catch { failed.append("login renewal / \(name): \(error)") }
+        do { try await check(base); print("PASS: login renewal / \(name)") }
+        catch let skipped as Skipped { print("SKIP: login renewal / \(name): \(skipped.reason)") }
+        catch { failed.append("login renewal / \(name): \(error)") }
     }
     guard failed.isEmpty else { throw ProviderCheck(failed.joined(separator: "\n")) }
 }

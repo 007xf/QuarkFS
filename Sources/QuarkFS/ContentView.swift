@@ -54,7 +54,7 @@ struct ContentView: View {
                         if case .failed(let message) = model.status { warning(message) }
                         if let issue = model.bridgeCacheCleanupIssue { warning(issue) }
                         if let issue = model.readIssue { warning(issue) }
-                        else if model.isReadingSlowly { warning(Self.slowReadNotice) }
+                        if model.isReadingSlowly, !model.isLoginExpired { warning(Self.slowReadNotice) }
                         if let release = model.automaticUpdateBanner { updateBanner(release) }
                         switch page {
                         case .overview: overview
