@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,7 +34,122 @@ const (
 	maxLinkCacheTTL      = 4 * time.Minute
 	linkExpiryMargin     = 60 * time.Second
 	maxCachedLinkEntries = 256
+
+	// Shorter content requests say more about latency than about speed.
+	speedMinRange = int64(1 << 20)
+
+	slowReadBPS      = 200_000
+	recoveredReadBPS = 300_000
+	slowReadWindow   = 60 * time.Second
+	recoveryWindow   = 15 * time.Second
+	// At full speed very little of the time is spent waiting, so enough data
+	// also completes a recovery window.
+	recoveryWindowBytes = int64(16 << 20)
+	recoveryWindows     = 2
 )
+
+// bodySpeedMeter measures how fast content arrives while at least one read is
+// waiting for it. Time spent outside a body read (a paused player, a link
+// lookup, a retry delay) says nothing about the connection and is not counted.
+type bodySpeedMeter struct {
+	mu     sync.Mutex
+	now    func() time.Time
+	notice func(slow bool, bps int64)
+
+	reads []*bodyRead // in progress, in the order they began
+	last  time.Time
+
+	waited time.Duration
+	bytes  int64
+	slow   bool
+	good   int // recovery windows passed in a row
+}
+
+// bodyRead holds the time since this read began that no completed read has
+// counted yet. Parallel reads therefore share their waiting time, and a
+// canceled read can still be left out afterwards.
+type bodyRead struct {
+	uncounted time.Duration
+}
+
+// One engine process serves one account, so all of its reads share a meter.
+var quarkFSBodySpeed = newBodySpeedMeter(time.Now, logBodySpeed)
+
+func newBodySpeedMeter(now func() time.Time, notice func(slow bool, bps int64)) *bodySpeedMeter {
+	return &bodySpeedMeter{now: now, notice: notice}
+}
+
+// The app matches both lines, see EngineLogMonitor.swift.
+func logBodySpeed(slow bool, bps int64) {
+	if slow {
+		fs.Logf(nil, "QuarkFS slow read: bps=%d", bps)
+	} else {
+		fs.Logf(nil, "QuarkFS read recovered: bps=%d", bps)
+	}
+}
+
+func (m *bodySpeedMeter) advanceLocked() {
+	now := m.now()
+	for _, read := range m.reads {
+		read.uncounted += now.Sub(m.last)
+	}
+	m.last = now
+}
+
+func (m *bodySpeedMeter) begin() *bodyRead {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.advanceLocked()
+	read := &bodyRead{}
+	m.reads = append(m.reads, read)
+	return read
+}
+
+func (m *bodySpeedMeter) end(read *bodyRead, n int, canceled bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.advanceLocked()
+	index := slices.Index(m.reads, read)
+	m.reads = slices.Delete(m.reads, index, index+1)
+	if canceled {
+		return
+	}
+	for i, other := range m.reads {
+		if i < index {
+			other.uncounted -= read.uncounted
+		} else {
+			other.uncounted = 0
+		}
+	}
+	m.waited += read.uncounted
+	m.bytes += int64(n)
+	m.settleLocked()
+}
+
+// settleLocked reports under the lock, so that notices keep their order.
+func (m *bodySpeedMeter) settleLocked() {
+	if m.slow {
+		if m.waited < recoveryWindow && m.bytes < recoveryWindowBytes {
+			return
+		}
+	} else if m.waited < slowReadWindow {
+		return
+	}
+	bps := m.bytes * 1e6 / max(1, m.waited.Microseconds())
+	m.waited, m.bytes = 0, 0
+	switch {
+	case !m.slow && bps < slowReadBPS:
+		m.slow, m.good = true, 0
+		m.notice(true, bps)
+	case m.slow && bps < recoveredReadBPS:
+		m.good = 0
+	case m.slow:
+		if m.good++; m.good == recoveryWindows {
+			m.slow = false
+			m.notice(false, bps)
+		}
+	}
+}
 
 type cachedDownloadLink struct {
 	url       string
@@ -389,13 +505,16 @@ type verifiedReader struct {
 	calls                    int
 	body                     io.ReadCloser
 	terminal                 error
+	meter                    *bodySpeedMeter
+	measured                 bool // the current request is long enough to measure
+	started                  bool // the current body has returned its first bytes
 }
 
 func (o *Object) openVerified(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
 	// Normalize a copy, preserving caller-owned options across independent seeks.
 	opts := append([]fs.OpenOption(nil), options...)
 	fs.FixRangeOption(opts, o.size)
-	r := &verifiedReader{object: o, srv: rest.NewClient(o.fs.client), last: o.size - 1, total: o.size}
+	r := &verifiedReader{object: o, srv: rest.NewClient(o.fs.client), last: o.size - 1, total: o.size, meter: quarkFSBodySpeed}
 	for _, option := range opts {
 		if span, ok := option.(*fs.RangeOption); ok {
 			if r.ranged {
@@ -496,6 +615,8 @@ func (r *verifiedReader) connect() error {
 			return err
 		}
 		r.body = resp.Body
+		r.measured = r.last-r.next+1 >= speedMinRange
+		r.started = false
 		return nil
 	}
 	return transientIncomplete("content retry budget exhausted")
@@ -562,7 +683,7 @@ func (r *verifiedReader) Read(p []byte) (int, error) {
 				return 0, err
 			}
 		}
-		n, err := r.body.Read(p[:min(int64(len(p)), r.last-r.next+1)])
+		n, err := r.readBody(p[:min(int64(len(p)), r.last-r.next+1)])
 		r.next += int64(n)
 		if err == nil || r.next > r.last {
 			return n, nil
@@ -585,6 +706,20 @@ func (r *verifiedReader) Read(p []byte) (int, error) {
 			return n, r.terminal
 		}
 	}
+}
+
+// The first read of a body also waits for the server to start sending, so it
+// is left out of the measurement as a whole.
+func (r *verifiedReader) readBody(p []byte) (int, error) {
+	if !r.measured || !r.started {
+		n, err := r.body.Read(p)
+		r.started = r.started || n > 0
+		return n, err
+	}
+	read := r.meter.begin()
+	n, err := r.body.Read(p)
+	r.meter.end(read, n, r.ctx.Err() != nil)
+	return n, err
 }
 
 func (r *verifiedReader) Close() error {

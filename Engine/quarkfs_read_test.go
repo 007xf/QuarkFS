@@ -858,3 +858,300 @@ func TestQuarkFSTransientPreservesCacheAndMultiStream(t *testing.T) {
 	require.NoError(t, fh2.Close())
 	require.Equal(t, int32(1), apiCalls.Load(), "multi-stream VFS reads must share one cached download link")
 }
+
+type fakeClock struct {
+	mu sync.Mutex
+	at time.Duration
+}
+
+func (c *fakeClock) add(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.at += d
+}
+
+func (c *fakeClock) elapsed() time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.at
+}
+
+func (c *fakeClock) now() time.Time { return time.Unix(1_700_000_000, 0).Add(c.elapsed()) }
+
+// speedRig opens real verified readers whose content follows a script. Each
+// body read calls next, which returns the byte count and moves the clock.
+type speedRig struct {
+	clock   fakeClock
+	meter   *bodySpeedMeter
+	object  *Object
+	next    func(limit int) (int, error)
+	notices []string
+	gets    int
+}
+
+func newSpeedRig(t *testing.T) *speedRig {
+	rig := &speedRig{}
+	rig.meter = newBodySpeedMeter(rig.clock.now, func(slow bool, bps int64) {
+		rig.notices = append(rig.notices, fmt.Sprintf("slow=%t bps=%d", slow, bps))
+	})
+	f := &Fs{client: &http.Client{Transport: rig}}
+	f.linkCache.now = rig.clock.now
+	f.linkCache.entries = map[string]cachedDownloadLink{
+		"sample": {url: "http://content.invalid/video", expiresAt: rig.clock.now().Add(1000 * time.Hour)},
+	}
+	rig.object = &Object{fs: f, size: fileSize, id: "sample", remote: "fixture.mp4", parentID: rootID}
+	return rig
+}
+
+func (rig *speedRig) RoundTrip(req *http.Request) (*http.Response, error) {
+	rig.gets++
+	var start, end int64
+	if _, err := fmt.Sscanf(req.Header.Get("Range"), "bytes=%d-%d", &start, &end); err != nil {
+		return nil, err
+	}
+	header := http.Header{}
+	header.Set("ETag", `"edition-1"`)
+	header.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, fileSize))
+	return &http.Response{StatusCode: http.StatusPartialContent, Header: header,
+		ContentLength: end - start + 1, Body: speedBody{rig}, Request: req}, nil
+}
+
+type speedBody struct{ rig *speedRig }
+
+func (b speedBody) Read(p []byte) (int, error) { return b.rig.next(len(p)) }
+func (b speedBody) Close() error               { return nil }
+
+// open requests length bytes and takes the first byte, which is not measured.
+func (rig *speedRig) open(t *testing.T, length int64) *verifiedReader {
+	t.Helper()
+	r, err := rig.object.openVerified(context.Background(), &fs.RangeOption{Start: boundary, End: boundary + length - 1})
+	require.NoError(t, err)
+	reader := r.(*verifiedReader)
+	reader.meter = rig.meter
+	rig.steps(t, reader, 1, 1, 0)
+	return reader
+}
+
+// steps makes count reads that each return n bytes after wait.
+func (rig *speedRig) steps(t *testing.T, r *verifiedReader, count, n int, wait time.Duration) {
+	t.Helper()
+	rig.next = func(int) (int, error) {
+		rig.clock.add(wait)
+		return n, nil
+	}
+	buffer := make([]byte, 16<<20)
+	for range count {
+		got, err := r.Read(buffer)
+		require.NoError(t, err)
+		require.Equal(t, n, got)
+	}
+}
+
+func TestQuarkFSSlowReadNotice(t *testing.T) {
+	rig := newSpeedRig(t)
+	r := rig.open(t, 1<<30)
+	rig.steps(t, r, 599, 10_000, 100*time.Millisecond)
+	assert.Empty(t, rig.notices, "less than a minute of waiting")
+	rig.steps(t, r, 1, 10_000, 100*time.Millisecond)
+	assert.Equal(t, []string{"slow=true bps=100000"}, rig.notices)
+	rig.steps(t, r, 3000, 10_000, 100*time.Millisecond)
+	assert.Len(t, rig.notices, 1, "a slow connection is reported once")
+
+	// 15 seconds, or 16 MiB if that comes first, make one recovery window.
+	rig.steps(t, r, 15, 300_000, time.Second)
+	assert.Len(t, rig.notices, 1, "one good window is not enough")
+	rig.steps(t, r, 15, 299_999, time.Second)
+	rig.steps(t, r, 15, 300_000, time.Second)
+	assert.Len(t, rig.notices, 1, "good windows must follow each other")
+	rig.steps(t, r, 15, 300_000, time.Second)
+	assert.Equal(t, []string{"slow=true bps=100000", "slow=false bps=300000"}, rig.notices)
+
+	rig.steps(t, r, 60, 100_000, time.Second)
+	assert.Len(t, rig.notices, 3, "a later slow phase is reported again")
+	rig.steps(t, r, 31, 1<<20, 10*time.Millisecond)
+	assert.Len(t, rig.notices, 3)
+	rig.steps(t, r, 1, 1<<20, 10*time.Millisecond)
+	assert.Equal(t, []string{"slow=true bps=100000", "slow=false bps=300000", "slow=true bps=100000", "slow=false bps=104857600"}, rig.notices)
+	assert.Equal(t, 1, rig.gets)
+}
+
+func TestQuarkFSSlowReadThreshold(t *testing.T) {
+	for _, tc := range []struct {
+		bps  int
+		slow bool
+	}{{199_000, true}, {199_999, true}, {200_000, false}} {
+		rig := newSpeedRig(t)
+		rig.steps(t, rig.open(t, 1<<30), 180, tc.bps, time.Second)
+		if tc.slow {
+			assert.Equal(t, []string{fmt.Sprintf("slow=true bps=%d", tc.bps)}, rig.notices)
+		} else {
+			assert.Empty(t, rig.notices)
+		}
+	}
+}
+
+func TestQuarkFSSlowReadRequestLength(t *testing.T) {
+	for _, tc := range []struct {
+		length  int64
+		notices int
+	}{{1<<20 - 1, 0}, {1 << 20, 1}} {
+		rig := newSpeedRig(t)
+		rig.steps(t, rig.open(t, tc.length), 120, 1000, time.Second)
+		assert.Len(t, rig.notices, tc.notices, "%d bytes requested", tc.length)
+	}
+}
+
+func TestQuarkFSSlowReadFalseAlarms(t *testing.T) {
+	for name, run := range map[string]func(*testing.T, *speedRig){
+		"small reads": func(t *testing.T, rig *speedRig) {
+			rig.steps(t, rig.open(t, 1<<30), 100_000, 512, time.Millisecond)
+		},
+		"paused player": func(t *testing.T, rig *speedRig) {
+			r := rig.open(t, 1<<30)
+			for range 10 {
+				rig.clock.add(5 * time.Minute)
+				rig.steps(t, r, 1, 100_000, time.Second)
+			}
+			assert.Equal(t, 10*time.Second, rig.meter.waited)
+		},
+		"short slow phase": func(t *testing.T, rig *speedRig) {
+			r := rig.open(t, 1<<30)
+			rig.steps(t, r, 30, 50_000, time.Second)
+			rig.steps(t, r, 120, 1_000_000, time.Second)
+		},
+		"first bytes": func(t *testing.T, rig *speedRig) {
+			for range 5 {
+				r, err := rig.object.openVerified(context.Background(), &fs.RangeOption{Start: boundary, End: boundary + 1<<30})
+				require.NoError(t, err)
+				reader := r.(*verifiedReader)
+				reader.meter = rig.meter
+				rig.steps(t, reader, 1, 1000, 2*time.Minute)
+			}
+			assert.Zero(t, rig.meter.waited)
+		},
+		"first bytes after reconnecting": func(t *testing.T, rig *speedRig) {
+			r := rig.open(t, 1<<30)
+			rig.next = func(int) (int, error) { return 1000, io.ErrUnexpectedEOF }
+			_, err := r.Read(make([]byte, 1000))
+			require.NoError(t, err)
+			rig.steps(t, r, 1, 1000, 2*time.Minute)
+			assert.Equal(t, 2, rig.gets)
+			assert.Zero(t, rig.meter.waited)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rig := newSpeedRig(t)
+			run(t, rig)
+			assert.Empty(t, rig.notices)
+		})
+	}
+}
+
+// parallelRead holds one body read open until the test lets it return.
+type parallelRead struct {
+	reader  *verifiedReader
+	release chan int
+	done    chan struct{}
+}
+
+func (rig *speedRig) start(t *testing.T) *parallelRead {
+	t.Helper()
+	p := &parallelRead{reader: rig.open(t, 1<<30), release: make(chan int), done: make(chan struct{})}
+	entered := make(chan struct{})
+	rig.next = func(int) (int, error) {
+		close(entered)
+		if n := <-p.release; n > 0 {
+			return n, nil
+		}
+		return 0, context.Canceled
+	}
+	go func() {
+		defer close(p.done)
+		_, _ = p.reader.Read(make([]byte, 16<<20))
+	}()
+	<-entered
+	return p
+}
+
+func (p *parallelRead) finish(n int) {
+	p.release <- n
+	<-p.done
+}
+
+func (p *parallelRead) abort() {
+	p.reader.cancel()
+	p.finish(0)
+}
+
+func TestQuarkFSSlowReadParallel(t *testing.T) {
+	check := func(rig *speedRig, waited time.Duration, bytes int64) {
+		t.Helper()
+		assert.Equal(t, waited, rig.meter.waited)
+		assert.Equal(t, bytes, rig.meter.bytes)
+		assert.Empty(t, rig.meter.reads)
+	}
+
+	rig := newSpeedRig(t) // 0-10 and 5-15 are 15 seconds
+	a := rig.start(t)
+	rig.clock.add(5 * time.Second)
+	b := rig.start(t)
+	rig.clock.add(5 * time.Second)
+	a.finish(1000)
+	rig.clock.add(5 * time.Second)
+	b.finish(2000)
+	check(rig, 15*time.Second, 3000)
+
+	rig = newSpeedRig(t) // 5-10 inside 0-15 counts once
+	a = rig.start(t)
+	rig.clock.add(5 * time.Second)
+	b = rig.start(t)
+	rig.clock.add(5 * time.Second)
+	b.finish(1000)
+	rig.clock.add(5 * time.Second)
+	a.finish(1000)
+	check(rig, 15*time.Second, 2000)
+
+	rig = newSpeedRig(t) // only the completed 5-10 counts
+	a = rig.start(t)
+	rig.clock.add(5 * time.Second)
+	b = rig.start(t)
+	rig.clock.add(5 * time.Second)
+	b.finish(1000)
+	rig.clock.add(5 * time.Second)
+	a.abort()
+	check(rig, 5*time.Second, 1000)
+
+	rig = newSpeedRig(t) // a seek cancels every stream at once
+	a, b = rig.start(t), rig.start(t)
+	rig.clock.add(2 * time.Minute)
+	a.abort()
+	b.abort()
+	check(rig, 0, 0)
+	assert.Empty(t, rig.notices)
+
+	rig = newSpeedRig(t) // two streams of 110 KB/s are 220 KB/s together
+	for range 120 {
+		a, b = rig.start(t), rig.start(t)
+		rig.clock.add(time.Second)
+		a.finish(110_000)
+		b.finish(110_000)
+	}
+	assert.Empty(t, rig.notices)
+}
+
+func TestQuarkFSSlowReadLog(t *testing.T) {
+	logged := captureLog(t)
+	rig := newSpeedRig(t)
+	r, err := rig.object.openVerified(context.Background(), &fs.RangeOption{Start: 0, End: 1 << 30})
+	require.NoError(t, err)
+	reader := r.(*verifiedReader)
+	require.Same(t, quarkFSBodySpeed, reader.meter, "all readers of the process share one meter")
+	reader.meter = newBodySpeedMeter(rig.clock.now, quarkFSBodySpeed.notice)
+	rig.steps(t, reader, 1, 1, 0)
+	rig.steps(t, reader, 60, 100_000, time.Second)
+	rig.steps(t, reader, 30, 400_000, time.Second)
+	lines := strings.Split(strings.TrimSpace(logged()), "\n")
+	require.Len(t, lines, 2)
+	assert.Regexp(t, `^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d NOTICE: QuarkFS slow read: bps=100000$`, lines[0])
+	assert.Regexp(t, `^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d NOTICE: QuarkFS read recovered: bps=400000$`, lines[1])
+}

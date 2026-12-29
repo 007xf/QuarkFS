@@ -93,6 +93,11 @@ func (f *Fs) downloadURLForRead(ctx context.Context, id string, cached bool) (st
                              "type Object struct {\n\tcheckVersion func(string) bool\n\tcachedRead bool")
     files[PROVIDER] = change(files[PROVIDER], "type Fs struct {",
                              "type Fs struct {\n\tlinkCache downloadLinkCache")
+    # Save each renewed login at once. The upstream delay relies on a later
+    # request or a clean shutdown, and the app reads the login from this file.
+    text = change(files[PROVIDER], "\tcookieSaveInterval    = time.Minute", "\tcookieSaveInterval    = 0")
+    files[PROVIDER] = change(text, "\ts.value = value\n\tif time.Since",
+                             "\tlogLoginRenewal(s.value, value)\n\ts.value = value\n\tif time.Since")
     text = change(files[CACHE], "\tctx, cancel := context.WithCancel(ctx)",
                   """\tif provider, ok := src.(interface{ QuarkFSGuard(func(string) bool) fs.Object }); ok {
 \t\tvar check func(string) bool
@@ -193,12 +198,14 @@ func (f *Fs) downloadURLForRead(ctx context.Context, id string, cached bool) (st
 OUTPUT = {
     ITEM: "011147bc9bd20e63769c37eb8b27b1576a906ff4be694190306ad815e36f8218",
     "vfs/vfscache/quarkfs_cache.go": "49dcf26813e9a9e18b368399265b1cec387f4a276f890bc9c17920e44a1cdb52",
-    PROVIDER: "9e40650fdf470c5dc5d8c88310429c893f241ee3c21ebbcb3bbf1b0954cf5cd7",
+    PROVIDER: "942dfb95ec18f8b160e290f839e57f7dafbbdb5c1ed14cf4522fc700e2d70617",
     CACHE: "2baa1bb1745f17825d29794400cb2d01679b35f83ac2ab065df84d3882136539",
     DIRECT: "3223c6ff50fd50890f5f233332e479e63b1e5508f0eade0ba9244f4c1c6b91ce",
     PARALLEL: "6a9c0439072db567e4ebe0a5c58f686bb316ad3b3ae72b28dec4a8993aa2f98d",
-    "backend/quark/quarkfs_read.go": "4aad8e55bd57e3a45d402d9f9b83bad8330fe054f14c88fd30c7b807561f2ce6",
-    "backend/quark/quarkfs_read_test.go": "3b055d10ae15b0576a0c9c9ce4acc4ceab9bb4d6ddbf84e25f80ace6d37752f6",
+    "backend/quark/quarkfs_read.go": "04a0b4488b9c1bed575a184acd11776203388f518eea5041b8394bdebe213def",
+    "backend/quark/quarkfs_read_test.go": "391a36c19251e318b82f9e68d184e383380c0a594653453f3870920d6877785e",
+    "backend/quark/quarkfs_login.go": "cea5562ed07af13abd02ab8bce66f16c5d2954abf8a26cbe23eccb37b59ae589",
+    "backend/quark/quarkfs_login_test.go": "47500459106fd79b242c2e6397be01780ad51362afe5614ba0ed002467b23ee3",
 }
 
 

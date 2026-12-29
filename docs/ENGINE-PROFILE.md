@@ -31,7 +31,7 @@ These hashes establish reproducibility of the provider source preparation, not a
 
 The second source preparation step, Scripts/engine-integrity.py, verifies the profile
 above plus the pinned VFS and parallel chunkedreader source files, applies the reviewed edits
-and checks eight output hashes (including all three Engine/*.go files). It stops on any mismatch. To
+and checks ten output hashes (including all five Engine/*.go files). It stops on any mismatch. To
 build using the same archive offline, set QUARKFS_ENGINE_ARCHIVE to its local path
 and GOPROXY=off when the pinned modules are already cached. Script 01 runs the
 selected Go tests inside the disposable source tree; they use loopback only.
@@ -64,3 +64,7 @@ unverified response stop the read and invalidate that clean read-only file's cac
 pure transport budget exhaustion fails the current range without discarding already-verified
 cached ranges. See [ADR 0002](decisions/0002-bound-provider-media-reads.md) and
 [ADR 0005](decisions/0005-link-cache-and-multistream-readahead.md).
+
+A login that Quark renews is written to the engine's config file at once, and a NOTICE names the
+changed cookies without their values. A second NOTICE reports content reads that stay below
+200 KB/s for a minute of waiting, and another one their recovery. Measuring adds no request.
