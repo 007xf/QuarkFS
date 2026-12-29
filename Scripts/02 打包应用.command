@@ -100,6 +100,7 @@ cp "$PROJECT_DIR/docs/decisions/0001-keep-native-control-and-engine.md" \
    "$PROJECT_DIR/docs/decisions/0004-cached-link-requests.md" \
    "$PROJECT_DIR/docs/decisions/0005-link-cache-and-multistream-readahead.md" \
    "$PROJECT_DIR/docs/decisions/0006-save-share-entry.md" \
+   "$PROJECT_DIR/docs/decisions/0007-keep-renewed-logins.md" \
    "$APP_DIR/Contents/Resources/Documentation/docs/decisions/"
 mkdir -p "$APP_DIR/Contents/Resources/Documentation/docs/images"
 cp "$PROJECT_DIR"/docs/images/{window,menubar,update}-{light,dark}.png "$APP_DIR/Contents/Resources/Documentation/docs/images/"
